@@ -62,7 +62,7 @@
 }
 ```
 
-`file` 是存在且未越界的仓库相对 POSIX 路径；`line` 为 1-based。所有模型候选和 verifier 的 `file/root_cause.primary_file/dataflow_path/origin_trace/related_locations` 在进入后续 prompt 或最终 JSON 前重新校验。`dataflow_path` 可选，元素为 `{file,line,message}`。
+`file` 是存在且未越界的仓库相对 POSIX 路径；`line` 为 1-based。所有模型候选和 verifier 的 `file/root_cause.primary_file/dataflow_path/origin_trace/related_locations` 在进入后续 prompt 或最终 JSON 前重新校验。最终 finding 的主 `line/end_line` 和所有路径节点还要核对当前文件行数；confirmed 的 `evidence` 必须能在定位文件中按空白归一化后原样找到。`dataflow_path` 可选，元素为非空 `{file,line,message}`。
 
 Adapter 必须返回 `complete|partial|failed`，并记录 `truncated`。缺失/超时/解析失败不得伪装为 complete。
 调用方显式传 `--engines` 子集时，未选的已注册引擎也必须生成 `skipped` 记录；重复引擎名只运行一次。合并闸会根据逐引擎记录重算顶层状态、缺口、未完成列表和已运行列表，拒绝不一致产物。
@@ -72,10 +72,10 @@ Adapter 必须返回 `complete|partial|failed`，并记录 `truncated`。缺失/
 严格对象（含批次完整性回执）：
 
 ```json
-{"batch": 0, "candidates_input": 12, "candidates_adjudicated": 12, "false_positive_count": 11, "false_positive_ids": ["..."], "duplicates_merged_count": 1, "confirmed": [], "needs_review": []}
+{"batch": 0, "verification_complete": true, "candidates_input": 1, "candidates_adjudicated": 1, "false_positive_count": 1, "false_positive_ids": ["c1"], "false_positive_details": [{"candidate_id":"c1","reason":"可靠缓解成立","evidence":[{"file":"app/Foo.kt","line":10,"message":"入口在 sink 前执行白名单校验","snippet":"require(host in trustedHosts)"}]}], "duplicates_merged_count": 0, "confirmed": [], "needs_review": []}
 ```
 
-`confirmed + needs_review + false_positive_count + duplicates_merged_count` 必须等于输入候选数；`false_positive_ids` 的长度必须等于假阳性计数。glob 合并模式会对照原始 verifier 批次，要求所有 finding 的 `source_candidate_ids` 与 `false_positive_ids` 互斥并精确覆盖全部输入 ID；同时核对候选输入/批次哈希和 provenance，拒绝只改总数、漏候选或替换产物。
+`confirmed + needs_review + false_positive_count + duplicates_merged_count` 必须等于输入候选数；`false_positive_ids` 的长度必须等于假阳性计数，每个 ID 必须有一条带真实源码位置、说明和原样源码 `snippet` 的 `false_positive_details` 排除证据。glob 合并模式会对照原始 verifier 批次，要求所有 finding 的 `source_candidate_ids` 与 `false_positive_ids` 互斥并精确覆盖全部输入 ID；同时核对候选输入/批次哈希和 provenance，拒绝只改总数、漏候选或替换产物。Fallback 使用同一结构保留候选，但写 `verification_complete=false`，最终状态必须 incomplete。
 
 confirmed 必需字段：
 
@@ -125,10 +125,11 @@ needs-review schema v2 的数组键为 `needs_review`，条目 `status=needs_rev
 ## 本次内去重
 
 1. Build-verify 给候选加入 ID/provenance，并尽量把同规则/同定位放在同批。
+   它还按当前 run manifest、Hunter sample 和 gap-audit 批次重建候选生产者的精确输入集合，缺失或额外输入都会失败；merge 再次复核。
 2. Verifier 为一次修复对应的所有表现分配相同结构化 root cause，并聚合 source IDs。
 3. Merge 以 root cause 跨文件、跨规则合并；保留证据更完整的主记录、最高受支持严重度及所有 related locations/provenance。
 4. 缺 root cause 的旧输入只做精确位置去重，并标记 `dedup_scope=exact_location`。
-5. Confirmed 与 needs-review 的同根因冲突由 confirmed 胜出并计数。
+5. Confirmed 与 needs-review 的同根因冲突由 confirmed 胜出并计数，但 review 的 candidate IDs、provenance、缺失证据和原因并入 `conflicting_review_evidence`。
 6. 不跨扫描记忆，不维护 fixed/wontfix/first_seen。
 
 ## 严重度
@@ -148,7 +149,7 @@ Hunter coverage 通过后必须建立 schema v2 `gap_audit_plan.json`。第二�
 
 - `complete`: 所选作用域、全部选择能力、AI 文件/视角/case、独立 gap audit、verifier 批次和 merge receipt 全部完成且无截断/跳过。
 - `complete_with_skips`: 执行成功，但存在显式排除或未授权 Lint 等覆盖缺口；`scan_complete=false`。
-- `incomplete`: 任一启用引擎 partial/failed、文件不可读/未索引/超预算、Hunter 或 gap-audit 覆盖率不通过、verifier 批缺失或输出不可解析。
+- `incomplete`: 任一启用引擎 partial/failed、文件不可读/未索引/超预算、Hunter 或 gap-audit 覆盖率不通过、verifier fallback、verifier 批缺失或输出不可解析。若 Verifier 候选交接和输出结构完整，较宽的覆盖/指纹失败仍保留已判定 JSON 并让 merge 非零退出；候选交接或输出本身不完整时不写新结果。
 - `not_applicable`: 作用域无该引擎支持的语言；不是覆盖缺口。
 - `skipped`: 明确配置排除，或 Lint 因未授权构建执行而安全跳过；进入 complete_with_skips。
 

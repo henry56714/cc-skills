@@ -126,6 +126,7 @@ def _run_verified_glob(
             (out / f"verified_batch_{index}.json").write_text(
                 json.dumps({
                     "batch": index,
+                    "verification_complete": True,
                     "candidates_input": 0,
                     "candidates_adjudicated": 0,
                     "false_positive_count": 0,
@@ -152,7 +153,9 @@ class Predicates(unittest.TestCase):
         self.assertTrue(mf._needs_origin("security/sql-injection-data-flow"))
         self.assertTrue(mf._needs_origin("security/exported-unprotected"))
         self.assertFalse(mf._needs_origin("security/hardcoded-secret"))
-        self.assertTrue(mf._has_origin({"dataflow_path": [{"line": 1}]}))
+        self.assertTrue(mf._has_origin({"dataflow_path": [{
+            "file": "app/Foo.java", "line": 1, "message": "entry",
+        }]}))
         self.assertFalse(mf._has_origin({"dataflow_path": []}))
 
     def test_engine_integrity_rejects_silently_omitted_adapters(self):
@@ -208,8 +211,8 @@ class MergeEndToEnd(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2)
         self.assertIn("skill/rules changed", proc.stderr)
-        self.assertFalse(findings_exists)
-        self.assertFalse(review_exists)
+        self.assertTrue(findings_exists)
+        self.assertTrue(review_exists)
 
     def test_adjudication_receipt_rejects_unaccounted_candidates(self):
         with self.assertRaises(ValueError):
@@ -295,14 +298,27 @@ class MergeEndToEnd(unittest.TestCase):
         self.assertEqual(review["needs_review"], [])
 
     def test_confirmed_wins_over_cross_file_review_with_same_root(self):
-        confirmed = _candidate(root_cause=_root())
+        confirmed = _candidate(
+            root_cause=_root(), source_candidate_ids=["confirmed-id"],
+            provenance=[{"source_kind": "tool_engine"}],
+        )
         review_item = _candidate(
             file="app/Config.xml", line=9, category="security/cleartext",
             rule_id="R-AI-034", root_cause=_root(), review_reason="uncertain",
+            missing_evidence=["release manifest"], source_candidate_ids=["review-id"],
+            provenance=[{"source_kind": "ai_hunter"}],
         )
         proc, found, review = _run({"confirmed": [confirmed], "needs_review": [review_item]})
         self.assertEqual(len(found["findings"]), 1)
         self.assertEqual(review["needs_review"], [])
+        self.assertEqual(
+            set(found["findings"][0]["source_candidate_ids"]),
+            {"confirmed-id", "review-id"},
+        )
+        self.assertEqual(
+            found["findings"][0]["conflicting_review_evidence"][0]["missing_evidence"],
+            ["release manifest"],
+        )
         self.assertEqual(json.loads(proc.stdout)["confirmed_review_conflicts_resolved"], 1)
 
     def test_bad_confirmed_rejected(self):
@@ -354,6 +370,49 @@ class MergeEndToEnd(unittest.TestCase):
                 "false_positive_count": 2, "false_positive_ids": ["c1"],
                 "duplicates_merged_count": 0, "confirmed": [], "needs_review": [],
             }, Path("verified_batch_0.json"), 0, inputs)
+
+    def test_false_positive_requires_reason_and_source_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            source = repo / "A.kt"
+            source.write_text("fun safe() = Unit\n")
+            inputs = [{"candidate_id": "c1", "file": "A.kt", "line": 1}]
+            payload = {
+                "false_positive_ids": ["c1"],
+                "false_positive_details": [{
+                    "candidate_id": "c1", "reason": "guard rejects external input",
+                    "evidence": [{
+                        "file": "A.kt", "line": 1, "message": "validated guard",
+                        "snippet": "fun safe() = Unit",
+                    }],
+                }],
+            }
+            mf._validate_false_positive_details(repo, payload, Path("verified.json"), inputs)
+            payload["false_positive_details"][0]["evidence"][0]["snippet"] = "not in source"
+            with self.assertRaisesRegex(ValueError, "不是源码原样片段"):
+                mf._validate_false_positive_details(repo, payload, Path("verified.json"), inputs)
+            payload.pop("false_positive_details")
+            with self.assertRaisesRegex(ValueError, "结构化排除证据"):
+                mf._validate_false_positive_details(repo, payload, Path("verified.json"), inputs)
+
+    def test_verified_locations_reject_out_of_range_lines_and_empty_origin_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "A.kt").write_text("fun f() = Unit\n")
+            with self.assertRaisesRegex(ValueError, "超出文件行数"):
+                mf._validate_verified_locations(repo, {
+                    "file": "A.kt", "line": 999, "evidence": "fun f()",
+                }, Path("verified.json"))
+            with self.assertRaisesRegex(ValueError, "缺少 file"):
+                mf._validate_verified_locations(repo, {
+                    "file": "A.kt", "line": 1, "evidence": "fun f()",
+                    "dataflow_path": [{}],
+                }, Path("verified.json"))
+            with self.assertRaisesRegex(ValueError, "原样源码片段"):
+                mf._validate_verified_locations(repo, {
+                    "file": "A.kt", "line": 1,
+                    "evidence": "this text is not in source",
+                }, Path("verified.json"), require_source_evidence=True)
 
     def test_verify_batch_mutation_after_build_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

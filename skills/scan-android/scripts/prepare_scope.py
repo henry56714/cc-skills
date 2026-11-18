@@ -54,7 +54,11 @@ CONTEXT_EXTENSIONS = {
     ".java", ".kt", ".kts", ".xml", ".json", ".yaml", ".yml",
     ".md", ".txt", ".feature", ".proto",
 }
-CONTEXT_DIRS = {"test", "tests", "androidTest", "integrationTest", "docs", "doc"}
+CONTEXT_DIRS = {
+    "test", "tests", "androidTest", "integrationTest", "testFixtures", "docs", "doc",
+}
+TEST_CONTEXT_DIRS = {"test", "tests", "androidTest", "integrationTest", "testFixtures"}
+DOCUMENTATION_CONTEXT_DIRS = {"docs", "doc"}
 GLOBAL_BUILD_FILES = {
     "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts",
     "gradle.properties", "gradle/libs.versions.toml", "gradle/verification-metadata.xml",
@@ -91,6 +95,14 @@ def _excluded(rel: str, patterns: list[str]) -> bool:
     if path.name in SKIP_FILES:
         return True
     return _matches_any(rel, patterns)
+
+
+def _is_context_path(rel: str, *, include_documentation: bool = False) -> bool:
+    """Return whether a path is test/spec/documentation context, not production."""
+    parts = set(Path(rel).parts)
+    return bool(parts & TEST_CONTEXT_DIRS) or (
+        not include_documentation and bool(parts & DOCUMENTATION_CONTEXT_DIRS)
+    )
 
 
 def _iter_source_files(repo: Path, roots: list[str], extensions: set[str], excludes: list[str]):
@@ -157,16 +169,19 @@ def _git_changed(repo: Path, ref: str) -> tuple[list[str], list[str]]:
     )
     if check.returncode != 0:
         raise ValueError(f"git ref 不存在或浅克隆中不可用: {ref}")
+    # NUL-delimited output is the only safe representation for arbitrary Git
+    # paths.  In particular, the default quoted form silently broke non-ASCII,
+    # tab and newline-containing source paths.
     diff = subprocess.run(
-        ["git", "-C", str(repo), "diff", "--name-status", "--find-renames", ref, "--"],
-        capture_output=True, text=True, check=True,
+        ["git", "-C", str(repo), "diff", "--name-status", "-z", "--find-renames", ref, "--"],
+        capture_output=True, check=True,
     )
     untracked = subprocess.run(
-        ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"],
-        capture_output=True, text=True, check=True,
+        ["git", "-C", str(repo), "ls-files", "-z", "--others", "--exclude-standard"],
+        capture_output=True, check=True,
     )
-    names = _parse_git_name_status(diff.stdout)
-    names.extend((raw, False) for raw in untracked.stdout.splitlines())
+    names = _parse_git_name_status_z(diff.stdout)
+    names.extend((os.fsdecode(raw), False) for raw in untracked.stdout.split(b"\0") if raw)
     seen: set[str] = set()
     existing: list[str] = []
     missing: list[str] = []
@@ -185,6 +200,32 @@ def _git_changed(repo: Path, ref: str) -> tuple[list[str], list[str]]:
         else:
             missing.append(rel)
     return existing, missing
+
+
+def _parse_git_name_status_z(raw: bytes) -> list[tuple[str, bool]]:
+    """Parse ``git diff --name-status -z``, keeping the destination of renames."""
+    fields = raw.split(b"\0")
+    if fields and not fields[-1]:
+        fields.pop()
+    result: list[tuple[str, bool]] = []
+    index = 0
+    while index < len(fields):
+        status = os.fsdecode(fields[index])
+        index += 1
+        if index >= len(fields):
+            raise ValueError("git diff --name-status -z 输出不完整")
+        first = os.fsdecode(fields[index])
+        index += 1
+        if status.startswith(("R", "C")):
+            if index >= len(fields):
+                raise ValueError("git rename/copy 输出缺少目标路径")
+            target = os.fsdecode(fields[index])
+            index += 1
+            result.append((first, status.startswith("R")))
+            result.append((target, False))
+        else:
+            result.append((first, status.startswith("D")))
+    return result
 
 
 def _module_for(rel: str, modules: list[str]) -> str | None:
@@ -365,7 +406,11 @@ def prepare_scope(
     extensions = set(info["source_extensions"])
     # Scan the whole source repository, not only settings.gradle modules: included
     # builds, convention plugins and shared/native roots can sit outside modules.
-    all_files = set(_iter_source_files(repo, [], extensions, excludes))
+    include_documentation = info.get("config", {}).get("include_documentation") is True
+    all_files = {
+        rel for rel in _iter_source_files(repo, [], extensions, excludes)
+        if not _is_context_path(rel, include_documentation=include_documentation)
+    }
 
     # 根级构建/版本目录不一定落在某个模块下，显式补入。
     for rel in GLOBAL_BUILD_FILES:

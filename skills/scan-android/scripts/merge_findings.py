@@ -43,6 +43,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from check_gap_audit_coverage import check as check_gap_audit_coverage  # noqa: E402
 from check_hunt_coverage import check as check_hunt_coverage  # noqa: E402
+from build_verify_batches import _required_pipeline_inputs  # noqa: E402
 from lib_scan import (
     atomic_write_json, current_skill_fingerprint, effective_excluded_engines,
     effective_hunt_policy, expand_cli_glob, finding_id, resolve_cli_path,
@@ -89,7 +90,17 @@ def _needs_origin(category: str) -> bool:
 
 
 def _has_origin(cand: dict) -> bool:
-    return bool(cand.get("dataflow_path")) or bool(cand.get("origin_trace"))
+    for field in ("dataflow_path", "origin_trace"):
+        value = cand.get(field)
+        if isinstance(value, list) and value and all(
+            isinstance(hop, dict)
+            and isinstance(hop.get("file"), str) and bool(hop.get("file", "").strip())
+            and type(hop.get("line")) is int and hop.get("line", 0) >= 1
+            and isinstance(hop.get("message"), str) and bool(hop.get("message", "").strip())
+            for hop in value
+        ):
+            return True
+    return False
 
 
 def main() -> int:
@@ -137,6 +148,8 @@ def main() -> int:
     run_manifest_path = _repo_path(repo, args.run_manifest)
     if receipt_path.exists():
         receipt_path.unlink()
+    verifier_complete = True
+    verifier_failures: list[dict] = []
     if args.verified_glob:
         # A failed re-merge must not leave prior-run final JSON looking current.
         for stale_output in (findings_path, needs_review_path):
@@ -152,6 +165,8 @@ def main() -> int:
             payload = _load_verified_glob(
                 args.verified_glob, verify_coverage_path, repo,
             )
+            verifier_complete = payload.pop("_verifier_complete", True)
+            verifier_failures = payload.pop("_verifier_failures", [])
         else:
             payload = json.loads(raw) if raw else {"confirmed": [], "needs_review": []}
     except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -238,7 +253,8 @@ def main() -> int:
     for key in records:
         if key in review_records:
             confirmed_review_conflicts += 1
-            review_records.pop(key, None)
+            review = review_records.pop(key)
+            records[key] = _merge_confirmed_review_conflict(records[key], review)
 
     findings_list = list(records.values())
     needs_review_list = list(review_records.values())
@@ -466,12 +482,15 @@ def main() -> int:
         artifact_paths = [*required_paths, *artifact_paths]
     artifact_paths = list(dict.fromkeys(path.resolve() for path in artifact_paths if path.is_file()))
     receipt_ok = not missing_inputs
+    # Once every verifier input and output has passed structural validation,
+    # retain those adjudicated results even if a wider coverage receipt fails.
+    # The non-zero exit and receipt.ok=false still force the report incomplete.
+    atomic_write_json(findings_path, {"schema_version": 4, "findings": findings_list})
+    atomic_write_json(
+        needs_review_path,
+        {"schema_version": 2, "needs_review": needs_review_list},
+    )
     if receipt_ok:
-        atomic_write_json(findings_path, {"schema_version": 4, "findings": findings_list})
-        atomic_write_json(
-            needs_review_path,
-            {"schema_version": 2, "needs_review": needs_review_list},
-        )
         artifact_paths.extend((findings_path.resolve(), needs_review_path.resolve()))
     atomic_write_json(receipt_path, {
         "ok": receipt_ok,
@@ -483,6 +502,8 @@ def main() -> int:
         "verify_coverage": args.verify_coverage if args.verified_glob else None,
         "artifacts_sha256": [_artifact_digest(repo, path) for path in artifact_paths],
         "results": {"confirmed": len(findings_list), "needs_review": len(needs_review_list)},
+        "verifier_complete": verifier_complete,
+        "verifier_failures": verifier_failures,
         "stats": out,
     })
     if not receipt_ok:
@@ -528,9 +549,48 @@ def _validated_repo_file(repo: Path, value: object, label: str) -> str:
     return rel
 
 
-def _validate_verified_locations(repo: Path, record: dict, source: Path) -> None:
+def _validated_line(repo: Path, rel: str, value: object, label: str) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{label} 必须是从 1 开始的整数")
+    try:
+        with (repo / rel).open("rb") as stream:
+            line_count = 0
+            last = b""
+            while chunk := stream.read(64 * 1024):
+                line_count += chunk.count(b"\n")
+                last = chunk[-1:]
+        if (repo / rel).stat().st_size and last != b"\n":
+            line_count += 1
+    except OSError as exc:
+        raise ValueError(f"{label} 对应文件不可读: {rel}") from exc
+    if value > line_count:
+        raise ValueError(f"{label} 超出文件行数: {value} > {line_count}")
+    return value
+
+
+def _validate_verified_locations(
+    repo: Path, record: dict, source: Path, *, require_source_evidence: bool = False,
+) -> None:
     """Reject model-created paths before they are persisted or exposed as links."""
     record["file"] = _validated_repo_file(repo, record.get("file"), f"{source}: file")
+    record["line"] = _validated_line(repo, record["file"], record.get("line"), f"{source}: line")
+    if "end_line" in record:
+        record["end_line"] = _validated_line(
+            repo, record["file"], record.get("end_line"), f"{source}: end_line",
+        )
+        if record["end_line"] < record["line"]:
+            raise ValueError(f"{source}: end_line 不能小于 line")
+    if not isinstance(record.get("evidence"), str) or not record.get("evidence", "").strip():
+        raise ValueError(f"{source}: evidence 必须是非空源码证据")
+    if require_source_evidence:
+        try:
+            source_text = (repo / record["file"]).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise ValueError(f"{source}: evidence 对应源码不可读") from exc
+        normalized_evidence = " ".join(record["evidence"].split())
+        normalized_source = " ".join(source_text.split())
+        if len(normalized_evidence) < 4 or normalized_evidence not in normalized_source:
+            raise ValueError(f"{source}: confirmed evidence 不是定位文件中的原样源码片段")
     root = record.get("root_cause")
     if isinstance(root, dict) and "primary_file" in root:
         root["primary_file"] = _validated_repo_file(
@@ -549,6 +609,19 @@ def _validate_verified_locations(repo: Path, record: dict, source: Path) -> None
                 location["file"] = _validated_repo_file(
                     repo, location["file"], f"{source}: {field}[{index}].file",
                 )
+            else:
+                raise ValueError(f"{source}: {field}[{index}] 缺少 file")
+            location["line"] = _validated_line(
+                repo,
+                location["file"],
+                location.get("line"),
+                f"{source}: {field}[{index}].line",
+            )
+            if field in {"dataflow_path", "origin_trace"} and (
+                not isinstance(location.get("message"), str)
+                or not location.get("message", "").strip()
+            ):
+                raise ValueError(f"{source}: {field}[{index}] 缺少非空 message")
 
 
 def _verify_input_paths(repo: Path, coverage_path: Path) -> list[Path]:
@@ -752,6 +825,36 @@ def _merge_records(left: dict, right: dict) -> dict:
     return richer
 
 
+def _merge_confirmed_review_conflict(confirmed: dict, review: dict) -> dict:
+    """Keep the confirmed decision while retaining contradictory evidence."""
+    merged = _merge_records(confirmed, review)
+    # A longer needs-review narrative must not replace the independently
+    # confirmed finding's actual decision fields.
+    for field in (
+        "id", "file", "line", "end_line", "rule_id", "category", "severity",
+        "title", "evidence", "why", "repro", "suggestion", "status",
+        "dedup_scope", "root_cause",
+    ):
+        if field in confirmed:
+            merged[field] = confirmed[field]
+    conflict = {
+        "file": review.get("file", ""),
+        "line": review.get("line", 0),
+        "rule_id": review.get("rule_id", ""),
+        "review_reason": review.get("review_reason", ""),
+        "missing_evidence": review.get("missing_evidence", []),
+        "source_candidate_ids": review.get("source_candidate_ids", []),
+        "provenance": review.get("provenance", []),
+    }
+    existing = merged.get("conflicting_review_evidence", [])
+    if not isinstance(existing, list):
+        existing = []
+    merged["conflicting_review_evidence"] = _dedup_dicts([
+        *(item for item in existing if isinstance(item, dict)), conflict,
+    ])
+    return merged
+
+
 def _dedup_dicts(items: list[dict], fields: tuple[str, ...] | None = None) -> list[dict]:
     seen: set[tuple | str] = set()
     result: list[dict] = []
@@ -809,10 +912,14 @@ def _load_verified_glob(pattern: str, coverage_path: Path, repo: Path) -> dict:
         )
     confirmed: list[dict] = []
     needs_review: list[dict] = []
+    verifier_complete = True
+    verifier_failures: list[dict] = []
     for path in files:
         obj = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(obj, dict):
             raise ValueError(f"verifier 输出必须是对象: {path}")
+        if type(obj.get("verification_complete")) is not bool:
+            raise ValueError(f"verifier 输出缺少 verification_complete 布尔回执: {path}")
         if not isinstance(obj.get("confirmed", []), list) or not isinstance(obj.get("needs_review", []), list):
             raise ValueError(f"verifier 输出数组字段无效: {path}")
         name = path.name
@@ -825,13 +932,29 @@ def _load_verified_glob(pattern: str, coverage_path: Path, repo: Path) -> dict:
         if not isinstance(input_obj, list):
             raise ValueError(f"verifier 输入批次必须是数组: {input_path}")
         _validate_adjudication(obj, path, batch_index, input_obj)
-        for record in obj.get("confirmed", []) + obj.get("needs_review", []):
+        _validate_false_positive_details(repo, obj, path, input_obj)
+        if obj["verification_complete"] is False:
+            verifier_complete = False
+            verifier_failures.append({
+                "batch": batch_index,
+                "reason": str(obj.get("verification_failure_reason") or "verifier fallback used"),
+            })
+        for record in obj.get("confirmed", []):
+            if not isinstance(record, dict):
+                raise ValueError(f"verifier finding 必须是对象: {path}")
+            _validate_verified_locations(repo, record, path, require_source_evidence=True)
+        for record in obj.get("needs_review", []):
             if not isinstance(record, dict):
                 raise ValueError(f"verifier finding 必须是对象: {path}")
             _validate_verified_locations(repo, record, path)
         confirmed.extend(obj.get("confirmed", []))
         needs_review.extend(obj.get("needs_review", []))
-    return {"confirmed": confirmed, "needs_review": needs_review}
+    return {
+        "confirmed": confirmed,
+        "needs_review": needs_review,
+        "_verifier_complete": verifier_complete,
+        "_verifier_failures": verifier_failures,
+    }
 
 
 def _validate_adjudication(
@@ -941,12 +1064,70 @@ def _validate_adjudication(
             )
 
 
+def _validate_false_positive_details(
+    repo: Path, obj: dict, path: Path, input_items: list[dict],
+) -> None:
+    false_ids = obj.get("false_positive_ids", [])
+    if not false_ids:
+        return
+    details = obj.get("false_positive_details")
+    if not isinstance(details, list) or not all(isinstance(item, dict) for item in details):
+        raise ValueError(f"verifier false positive 缺少结构化排除证据: {path}")
+    detail_ids = [item.get("candidate_id") for item in details]
+    if len(detail_ids) != len(set(detail_ids)) or set(detail_ids) != set(false_ids):
+        raise ValueError(f"verifier false_positive_details 未精确覆盖 false_positive_ids: {path}")
+    input_by_id = {
+        str(item.get("candidate_id")): item for item in input_items
+        if isinstance(item, dict) and item.get("candidate_id")
+    }
+    for detail in details:
+        candidate_id = detail["candidate_id"]
+        if not isinstance(detail.get("reason"), str) or not detail.get("reason", "").strip():
+            raise ValueError(f"verifier false positive 缺少排除理由: {path} id={candidate_id}")
+        evidence = detail.get("evidence")
+        if not isinstance(evidence, list) or not evidence or not all(
+            isinstance(item, dict) for item in evidence
+        ):
+            raise ValueError(f"verifier false positive 缺少排除证据位置: {path} id={candidate_id}")
+        for index, location in enumerate(evidence):
+            rel = _validated_repo_file(
+                repo, location.get("file"),
+                f"{path}: false_positive_details[{candidate_id}].evidence[{index}].file",
+            )
+            _validated_line(
+                repo, rel, location.get("line"),
+                f"{path}: false_positive_details[{candidate_id}].evidence[{index}].line",
+            )
+            if not isinstance(location.get("message"), str) or not location.get("message", "").strip():
+                raise ValueError(
+                    f"{path}: false_positive_details[{candidate_id}].evidence[{index}] 缺少 message"
+                )
+            snippet = location.get("snippet")
+            if not isinstance(snippet, str) or not snippet.strip():
+                raise ValueError(
+                    f"{path}: false_positive_details[{candidate_id}].evidence[{index}] 缺少源码 snippet"
+                )
+            try:
+                source_text = (repo / rel).read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                raise ValueError(
+                    f"{path}: false_positive_details[{candidate_id}] 排除证据源码不可读"
+                ) from exc
+            if " ".join(snippet.split()) not in " ".join(source_text.split()):
+                raise ValueError(
+                    f"{path}: false_positive_details[{candidate_id}] snippet 不是源码原样片段"
+                )
+        if candidate_id not in input_by_id:
+            raise ValueError(f"verifier false positive 引用未知候选: {path} id={candidate_id}")
+
+
 def _validate_verify_coverage_artifacts(coverage: dict, repo: Path, source: Path) -> None:
     """Bind verifier batches to the exact candidate inputs used to build them."""
     inputs = coverage.get("inputs")
     if not isinstance(inputs, list) or not inputs:
         raise ValueError(f"verifier 覆盖率缺候选输入回执: {source}")
     candidate_total = 0
+    actual_input_paths: set[Path] = set()
     for index, receipt in enumerate(inputs):
         if not isinstance(receipt, dict):
             raise ValueError(f"verifier 输入回执无效: {source} inputs[{index}]")
@@ -977,8 +1158,17 @@ def _validate_verify_coverage_artifacts(coverage: dict, repo: Path, source: Path
         if actual_count != count:
             raise ValueError(f"verifier 候选输入计数在分批后发生变化: {path}")
         candidate_total += count
+        actual_input_paths.add(path.resolve())
     if candidate_total != coverage.get("candidates_input"):
         raise ValueError(f"verifier 输入回执候选总数不守恒: {source}")
+    required_inputs = _required_pipeline_inputs(repo)
+    if required_inputs is not None and actual_input_paths != required_inputs:
+        missing = sorted(_display_path(repo, path) for path in required_inputs - actual_input_paths)
+        extra = sorted(_display_path(repo, path) for path in actual_input_paths - required_inputs)
+        raise ValueError(
+            "verifier 输入回执未与当前运行计划精确一致: "
+            f"missing={missing}, extra={extra}"
+        )
 
     batch_files = coverage.get("batch_files", [])
     receipts = coverage.get("batch_receipts")

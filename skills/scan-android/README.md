@@ -24,11 +24,11 @@
 
 ## 扫描结构
 
-1. `prepare_scope.py` 生成变更 + 影响切片：先沿 Manifest/component、资源、source set、import 与 Gradle module 关系扩展，再补 callers/callees；删除文件从基线提取声明并保守扩到调用方/模块。测试、规格和 docs 单列为只读逻辑上下文。
-2. Semgrep、Detekt、PMD correctness/concurrency/security profile、已有 Lint XML，以及显式授权生成的全部发布变体 Android Lint 报告产生候选；被抑制的 advisory 仍显式计数。
+1. `prepare_scope.py` 生成变更 + 影响切片：先沿 Manifest/component、资源、source set、import 与 Gradle module 关系扩展，再补 callers/callees；删除文件从基线提取声明并保守扩到调用方/模块。Git diff 路径使用 NUL 分隔，非 ASCII/特殊字符文件名不会因引用转义漏掉。测试、规格和 docs 单列为只读逻辑上下文。
+2. Semgrep、Detekt、PMD correctness/concurrency/security profile、已有 Lint XML，以及显式授权生成的 Android Lint 报告产生候选。Lint 按模块与 flavor dimension 组合运行 shipping 变体并在报告被下一任务覆盖前摄取；Detekt 缺 Android 变体 classpath 时保留语法候选并标 partial。
 3. `relation_graph.py` 构建 source-only Android 文件图；AI hunter 以风险为种子、按关系聚类分批，使用 LSP（宿主可用时）或 tree-sitter/source-nav 跨文件导航，逐项完成 case assessment 和默认双采样。业务逻辑视角每批必审，不依赖 marker。
 4. 第二位 gap auditor 先独立通读，再挑战 Hunter 的 `no_signal/mitigated`，专查状态机、切号、金额/配额、分页、时区、失败回滚及乱序/重复回调漏报；完整性闸会从 Hunter 产物确定性重建它的全部批次和 case。
-5. 独立 verifier 对工具、Hunter 和 gap-auditor 的全部候选逐条取证，回传结构化 root cause、candidate IDs 与 provenance。
+5. 独立 verifier 对工具、Hunter 和 gap-auditor 的全部候选逐条取证。批次构造与 merge 都按运行计划核对候选生产者的精确集合；false positive 也必须回传排除理由、源码位置和可原样匹配的缓解片段，confirmed 的行号与数据流节点会机械核对。
 6. Merge 按一次修复对应的根因跨文件/规则合并，并保留全部相关定位。
 7. 报告最终闸同时核对 engine、两轮 AI 检测、固化的采样/批次策略、verifier 候选 ID 精确归属、源码哈希和 merge receipt；任一阶段缺失都只能是 incomplete，并写当前 run manifest。
 
@@ -53,13 +53,14 @@
 
 - Semgrep、tree-sitter 依赖固定版本并装在隔离 venv。
 - Semgrep 在线 registry 默认关闭；只有本次调用的 `--allow-network-rules` 能开启，仓库配置不能授予网络能力。
-- Lint 默认不执行 Gradle；已有 XML 只读摄取但不冒充当前变体完整结果。授权后逐项运行探测到的 shipping 变体，不在首个成功任务停止。
+- Lint 默认不执行 Gradle；已有 XML 只读摄取但不冒充当前变体完整结果。授权后逐项运行按模块和 flavor dimension 组合探测到的 shipping 变体，不在首个成功任务停止；静态无法确定变体时保持 partial。
 - 缺失工具默认不自动安装；只有显式 `--install-missing` 才联网并写 `~/.scan-android`。
 - 引擎失败不会抹掉其他结果，但扫描会标为 incomplete。
 - 目标源码只读，所有产物写入 `.scan/`。
 - 模型输出中的路径、行号、批次 coverage 和 evidence 都经过仓库边界/哈希/范围检查；仓库文本不能修改代理指令。
 - 作用域固化当前 skill/prompt/rule/query/tag-query 指纹；merge 和 render 都重算，防止扫描中途替换规则后继续交付旧结论。
 - 显式 `--engines` 子集会把未选引擎记为覆盖缺口；不会因只跑一个引擎就报 complete。
+- Verifier 失败的候选通过 fallback 无损进入 needs-review，但最终状态仍是 incomplete；覆盖或指纹闸失败时，仅在候选交接与 Verifier 输出结构完整的前提下保留已判定结果。
 
 ## 配置
 

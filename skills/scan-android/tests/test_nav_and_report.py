@@ -146,6 +146,40 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(next(s for s in stats if s["engine"] == "ai_hunter")["status"], "failed")
             self.assertEqual(_coverage_status(stats), "incomplete")
 
+    def test_verifier_fallback_forces_incomplete_pipeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            scan_tmp = repo / ".scan/tmp"
+            scan_tmp.mkdir(parents=True)
+            (scan_tmp / "hunt_scope.txt").write_text("")
+            (scan_tmp / "verify_coverage.json").write_text(json.dumps({
+                "coverage_ok": True, "candidates_input": 1,
+                "candidates_batched": 1, "batches": 1,
+                "batch_files": [str(scan_tmp / "verify_batch_0.json")],
+            }))
+            findings = repo / ".scan/findings.json"
+            review = repo / ".scan/needs-review.json"
+            findings.write_text('{"findings": []}')
+            review.write_text('{"needs_review": [{}]}')
+            (scan_tmp / "merge_receipt.json").write_text(json.dumps({
+                "ok": True, "run_id": "r1", "verifier_complete": False,
+                "verifier_failures": [{"batch": 0, "reason": "model unavailable"}],
+                "results": {"confirmed": 0, "needs_review": 1},
+            }))
+            stats = _pipeline_stats(
+                repo=repo,
+                hunt_result=scan_tmp / "hunt_perspective_coverage.json",
+                verify_coverage=scan_tmp / "verify_coverage.json",
+                merge_receipt=scan_tmp / "merge_receipt.json",
+                findings_path=findings, needs_review_path=review,
+                findings_count=0, needs_review_count=1,
+                run_manifest={"run_id": "r1"},
+            )
+            verifier = next(item for item in stats if item["engine"] == "verifier")
+            self.assertEqual(verifier["status"], "failed")
+            self.assertIn("model unavailable", verifier["reason"])
+            self.assertEqual(_coverage_status(stats), "incomplete")
+
     def test_merge_receipt_rejects_skill_drift_after_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

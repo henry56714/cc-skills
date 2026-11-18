@@ -233,6 +233,7 @@ def _pipeline_stats(
         ))
 
     verify, error = _read_object(verify_coverage)
+    receipt, receipt_error = _read_object(merge_receipt)
     verify_ok = (
         verify is not None
         and verify.get("coverage_ok") is True
@@ -242,13 +243,22 @@ def _pipeline_stats(
         and isinstance(verify.get("batch_files"), list)
         and type(verify.get("batches")) is int
         and verify.get("batches") == len(verify.get("batch_files"))
+        and isinstance(receipt, dict)
+        and receipt.get("verifier_complete", True) is True
     )
+    verifier_reason = ""
+    if not verify_ok:
+        if isinstance(receipt, dict) and receipt.get("verifier_complete") is False:
+            failures = receipt.get("verifier_failures", [])
+            verifier_reason = f"verifier fallback used: {failures}"
+        else:
+            verifier_reason = error or receipt_error or "verify coverage is invalid or not lossless"
     stats.append(_phase(
         "verifier", "complete" if verify_ok else "failed",
-        "" if verify_ok else error or "verify coverage is invalid or not lossless",
+        verifier_reason,
     ))
 
-    receipt, error = _read_object(merge_receipt)
+    error = receipt_error
     run_id = run_manifest.get("run_id")
     artifacts_ok, artifacts_error = _verify_receipt_artifacts(repo, receipt)
     fingerprint_ok = (

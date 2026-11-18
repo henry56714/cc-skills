@@ -53,6 +53,8 @@ def build_fallback(batch_path: Path, reason: str, language: str = "zh") -> dict:
         })
     return {
         "batch": int(match.group(1)),
+        "verification_complete": False,
+        "verification_failure_reason": reason,
         "candidates_input": len(values),
         "candidates_adjudicated": len(values),
         "false_positive_count": 0,

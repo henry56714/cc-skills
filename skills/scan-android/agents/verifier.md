@@ -71,10 +71,20 @@ Semgrep taint 候选可能带 `dataflow_path`；它是追踪线索，不是最�
 ```json
 {
   "batch": 0,
-  "candidates_input": 12,
-  "candidates_adjudicated": 12,
-  "false_positive_count": 8,
-  "false_positive_ids": ["candidate-id-1", "candidate-id-2"],
+  "verification_complete": true,
+  "candidates_input": 5,
+  "candidates_adjudicated": 5,
+  "false_positive_count": 1,
+  "false_positive_ids": ["candidate-id-1"],
+  "false_positive_details": [
+    {
+      "candidate_id": "candidate-id-1",
+      "reason": "该入口在调用 sink 前执行固定 host 白名单校验",
+      "evidence": [
+        {"file": "app/src/main/java/example/Foo.kt", "line": 30, "message": "只允许配置中的受信 host", "snippet": "require(url.host in trustedHosts)"}
+      ]
+    }
+  ],
   "duplicates_merged_count": 2,
   "confirmed": [
     {
@@ -94,7 +104,7 @@ Semgrep taint 候选可能带 `dataflow_path`；它是追踪线索，不是最�
         "symbol": "Foo.handleImport",
         "failure_mode": "unvalidated-path-containment"
       },
-      "source_candidate_ids": ["c0ffee1234"],
+      "source_candidate_ids": ["c0ffee1234", "c0ffee5678", "c0ffee9012"],
       "provenance": [{"source_kind": "ai_hunter", "hunter_batch": 2, "hunter_sample": 0}],
       "dataflow_path": [
         {"file": "app/src/main/AndroidManifest.xml", "line": 20, "message": "Activity 对外导出"},
@@ -128,11 +138,11 @@ Semgrep taint 候选可能带 `dataflow_path`；它是追踪线索，不是最�
 }
 ```
 
-每条 `confirmed` 必须包含 `file,line,rule_id,category,severity,title,evidence,why,repro,suggestion,root_cause,source_candidate_ids,provenance`。跨文件或条件触发项还须有 `dataflow_path` 或 `origin_trace`。
+每条 `confirmed` 必须包含 `file,line,rule_id,category,severity,title,evidence,why,repro,suggestion,root_cause,source_candidate_ids,provenance`。`evidence` 必须是 `file` 中能原样找到的源码片段，不要改写、概括或用省略号；跨文件或条件触发项还须有 `dataflow_path` 或 `origin_trace`。
 
 每条 `needs_review` 至少包含前述定位/描述字段、`root_cause`、`source_candidate_ids`、`provenance` 及 `review_reason`；尽量给 `missing_evidence`。它们不计入正式漏洞，但必须可执行地说明后续复核方法。
 
-顶层字段是逐候选完整性回执：`batch` 取候选文件名 `verify_batch_N.json` 的 `N`；`candidates_input` 与 `candidates_adjudicated` 都必须等于输入数组长度；`false_positive_ids` 必须逐项列出判为假阳性的输入 `candidate_id`，其长度等于 `false_positive_count`。所有 finding 的 `source_candidate_ids` 与 `false_positive_ids` 必须互斥且恰好覆盖全部输入 ID；并满足 `confirmed.length + needs_review.length + false_positive_count + duplicates_merged_count == candidates_input`。多个候选合并成一条同根因 finding 时，多出来的候选计入 `duplicates_merged_count`。不得用虚假计数掩盖未处理候选。
+顶层字段是逐候选完整性回执：正常完成时 `verification_complete=true`；`batch` 取候选文件名 `verify_batch_N.json` 的 `N`；`candidates_input` 与 `candidates_adjudicated` 都必须等于输入数组长度；`false_positive_ids` 必须逐项列出判为假阳性的输入 `candidate_id`，其长度等于 `false_positive_count`。每个 false positive 还必须在 `false_positive_details` 中给出同一 ID、具体排除理由及至少一个真实源码 `file:line:message:snippet` 证据；`snippet` 必须是对应文件中能原样找到的缓解/不可达证据，不能只交 ID 或概括性解释。所有 finding 的 `source_candidate_ids` 与 `false_positive_ids` 必须互斥且恰好覆盖全部输入 ID；并满足 `confirmed.length + needs_review.length + false_positive_count + duplicates_merged_count == candidates_input`。多个候选合并成一条同根因 finding 时，多出来的候选计入 `duplicates_merged_count`。不得用虚假计数掩盖未处理候选。
 
 ## 约束
 
@@ -141,4 +151,4 @@ Semgrep taint 候选可能带 `dataflow_path`；它是追踪线索，不是最�
 - 可以为验证调用关系读取作用域外文件，但不得借机寻找新 finding。
 - 每批建议不超过 20 个候选；如果输入更多，仍全部处理，不得截断。
 - `title/why/repro/suggestion/review_reason` 使用指定语言。
-- JSON 中不得重复；空输入批次返回完整计数均为 0 的对象，不能省略完整性回执。
+- JSON 中不得重复；空输入批次也返回 `verification_complete=true`、完整计数均为 0、空 `false_positive_ids/false_positive_details` 的对象，不能省略完整性回执。

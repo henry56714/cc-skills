@@ -32,6 +32,21 @@ def build(
     max_candidates: int = 20,
     token_budget: int = 30_000,
 ) -> dict:
+    required_inputs = _required_pipeline_inputs(repo)
+    if required_inputs is not None:
+        actual_inputs = {path.resolve() for path in inputs}
+        missing_inputs = sorted(
+            _display_path(repo, path) for path in required_inputs - actual_inputs
+        )
+        extra_inputs = sorted(
+            _display_path(repo, path) for path in actual_inputs - required_inputs
+        )
+        if missing_inputs or extra_inputs:
+            raise ValueError(
+                "verifier 候选输入未与当前运行计划精确一致: "
+                f"missing={missing_inputs}, extra={extra_inputs}"
+            )
+
     all_candidates: list[dict] = []
     source_counts: list[dict] = []
     for path in inputs:
@@ -129,11 +144,86 @@ def build(
         "candidate_ids_unique": len({c["candidate_id"] for c in all_candidates}),
         "batch_files": batch_files,
         "batch_receipts": batch_receipts,
+        "required_inputs_checked": required_inputs is not None,
     }
     (out_dir / "verify_coverage.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     return result
+
+
+def _display_path(repo: Path, path: Path) -> str:
+    try:
+        return path.resolve().relative_to(repo.resolve()).as_posix()
+    except ValueError:
+        return str(path.resolve())
+
+
+def _load_object(path: Path, label: str) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{label} 不可读: {path}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} 必须是 JSON 对象: {path}")
+    return value
+
+
+def _required_pipeline_inputs(repo: Path) -> set[Path] | None:
+    """Return the exact candidate producers required by the current run.
+
+    Standalone library callers without a run manifest retain the old generic
+    batching behavior.  A real scan always has the manifest and therefore
+    cannot omit one producer while presenting an internally consistent subset.
+    """
+    tmp = repo / ".scan/tmp"
+    manifest_path = tmp / "run_manifest.json"
+    if not manifest_path.is_file():
+        return None
+    manifest = _load_object(manifest_path, "run manifest")
+    required = {(tmp / "engine-results.json").resolve()}
+    excluded = manifest.get("effective_excluded_engines", [])
+    hunt_scope = tmp / "hunt_scope.txt"
+    try:
+        ai_required = (
+            isinstance(excluded, list)
+            and "ai" not in excluded
+            and bool(hunt_scope.read_text(encoding="utf-8").strip())
+        )
+    except OSError as exc:
+        raise ValueError(f"hunt scope 不可读: {hunt_scope}: {exc}") from exc
+    if not ai_required:
+        return required
+
+    hunt = _load_object(tmp / "hunt_perspective_coverage.json", "Hunter coverage")
+    gap = _load_object(tmp / "gap_audit_coverage.json", "gap-audit coverage")
+    if hunt.get("ok") is not True or gap.get("ok") is not True:
+        raise ValueError("Hunter 或 gap-audit coverage 未通过，不能构造 verifier 输入")
+    policy = manifest.get("effective_hunt_policy", {})
+    samples = policy.get("samples") if isinstance(policy, dict) else None
+    if type(samples) is not int or samples < 1:
+        raise ValueError("run manifest 缺少合法 Hunter samples")
+    hunt_batches = hunt.get("batches")
+    if not isinstance(hunt_batches, list) or not all(isinstance(item, dict) for item in hunt_batches):
+        raise ValueError("Hunter coverage 缺少合法 batches")
+    for detail in hunt_batches:
+        batch = detail.get("batch")
+        if type(batch) is not int:
+            raise ValueError("Hunter coverage batch 编号无效")
+        for sample in range(samples):
+            required.add((tmp / f"hunt_result_{batch}_{sample}.json").resolve())
+    gap_batches = gap.get("batches")
+    if not isinstance(gap_batches, list) or not all(isinstance(item, dict) for item in gap_batches):
+        raise ValueError("gap-audit coverage 缺少合法 batches")
+    for detail in gap_batches:
+        batch = detail.get("batch")
+        if type(batch) is not int:
+            raise ValueError("gap-audit coverage batch 编号无效")
+        required.add((tmp / f"hunt_gap_result_{batch}.json").resolve())
+    missing_files = sorted(_display_path(repo, path) for path in required if not path.is_file())
+    if missing_files:
+        raise ValueError(f"当前运行缺少候选生产者输出: {missing_files}")
+    return required
 
 
 _HUNT_RESULT_RE = re.compile(r"hunt_result_(\d+)_(\d+)\.json$")

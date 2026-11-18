@@ -207,6 +207,38 @@ class HuntBatchTests(unittest.TestCase):
 
 
 class VerifyBatchTests(unittest.TestCase):
+    def test_current_run_requires_every_hunter_and_gap_candidate_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            out = repo / ".scan/tmp"
+            out.mkdir(parents=True)
+            (out / "run_manifest.json").write_text(json.dumps({
+                "effective_excluded_engines": [],
+                "effective_hunt_policy": {"samples": 1},
+            }))
+            (out / "hunt_scope.txt").write_text("A.kt\n")
+            (out / "engine-results.json").write_text('{"candidates": []}')
+            (out / "hunt_result_0_0.json").write_text('{"candidates": []}')
+            (out / "hunt_gap_result_0.json").write_text('{"candidates": []}')
+            (out / "hunt_perspective_coverage.json").write_text(json.dumps({
+                "ok": True, "batches": [{"batch": 0}],
+            }))
+            (out / "gap_audit_coverage.json").write_text(json.dumps({
+                "ok": True, "batches": [{"batch": 0}],
+            }))
+            with self.assertRaisesRegex(ValueError, "missing=.*hunt_gap_result_0"):
+                vb.build(
+                    repo,
+                    [out / "engine-results.json", out / "hunt_result_0_0.json"],
+                    out,
+                )
+            result = vb.build(repo, [
+                out / "engine-results.json", out / "hunt_result_0_0.json",
+                out / "hunt_gap_result_0.json",
+            ], out)
+            self.assertTrue(result["coverage_ok"])
+            self.assertTrue(result["required_inputs_checked"])
+
     def test_all_candidates_are_batched_without_fixed_batch_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -314,6 +346,8 @@ class FallbackVerifierTests(unittest.TestCase):
                 {"candidate_id": "b", "file": "B.java", "line": 2},
             ]))
             result = build_fallback(batch, "model unavailable")
+            self.assertFalse(result["verification_complete"])
+            self.assertEqual(result["verification_failure_reason"], "model unavailable")
             self.assertEqual(result["batch"], 3)
             self.assertEqual(result["candidates_adjudicated"], 2)
             self.assertEqual(len(result["needs_review"]), 2)

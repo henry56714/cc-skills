@@ -11,6 +11,7 @@ sys.path.insert(0, str(SCRIPTS))
 from adapters.semgrep_adapter import SemgrepAdapter, _contextual_suppression, _extract_dataflow_path  # noqa: E402
 from adapters.base import ScanContext  # noqa: E402
 from adapters.lint_adapter import LintAdapter, _parse_lint_xml  # noqa: E402
+from adapters.detekt_adapter import DetektAdapter  # noqa: E402
 from adapters.pmd_adapter import _parse_violation, _should_emit  # noqa: E402
 from run_engines import _overall_status, _select_engines, _unselected_engine_gaps  # noqa: E402
 from lib_scan import Candidate  # noqa: E402
@@ -69,7 +70,7 @@ class SemgrepDataflowTests(unittest.TestCase):
             self.assertFalse(any(arg.startswith("p/") for arg in command))
             self.assertTrue(any("未获调用方" in note.get("note", "") for note in result.notes))
 
-    def test_sticky_broadcast_and_finally_release_are_suppressed(self):
+    def test_only_locally_provable_sticky_broadcast_is_suppressed(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             source = repo / "A.java"
@@ -88,7 +89,23 @@ class SemgrepDataflowTests(unittest.TestCase):
                 snippet="manager.registerListener(listener, sensor, 1)",
             )
             self.assertEqual(_contextual_suppression(sticky, repo), "sticky-broadcast-null-receiver")
-            self.assertEqual(_contextual_suppression(paired, repo), "paired-release-in-finally")
+            self.assertEqual(_contextual_suppression(paired, repo), "")
+
+    def test_manifest_comment_does_not_suppress_missing_coarse_permission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            manifest = repo / "AndroidManifest.xml"
+            manifest.write_text(
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android">'
+                '<!-- android.permission.ACCESS_COARSE_LOCATION -->'
+                '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>'
+                '</manifest>'
+            )
+            candidate = Candidate(
+                engine="semgrep", rule_id="R-SG-060", file="AndroidManifest.xml", line=1,
+                category="stability/location-permission-pair", severity="major",
+            )
+            self.assertEqual(_contextual_suppression(candidate, repo), "")
 
 
 class LintParserTests(unittest.TestCase):
@@ -192,7 +209,8 @@ class LintParserTests(unittest.TestCase):
             def run_lint(command, **_kwargs):
                 calls.append(command[2])
                 index = len(calls)
-                report = repo / f"app/build/reports/lint-results-{index}.xml"
+                # Gradle variant tasks commonly overwrite the same report path.
+                report = repo / "app/build/reports/lint-results.xml"
                 report.parent.mkdir(parents=True, exist_ok=True)
                 report.write_text(
                     f'<issues><issue id="VariantRule{index}" severity="Warning" message="m">'
@@ -210,6 +228,28 @@ class LintParserTests(unittest.TestCase):
                 coverage_note["tasks_with_fresh_reports"],
                 ["lintPaidRelease", "lintFreeRelease"],
             )
+
+
+class DetektCoverageTests(unittest.TestCase):
+    def test_source_only_cli_is_partial_without_android_variant_classpath(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            source = repo / "A.kt"
+            source.write_text("fun f() = Unit\n")
+            fake_jar = repo / "detekt.jar"
+            fake_jar.write_bytes(b"jar")
+            ctx = ScanContext(repo=repo, scope_files=["A.kt"], rules_dir=repo)
+
+            def run_detekt(command, **_kwargs):
+                report_arg = next(value for value in command if value.startswith("xml:"))
+                Path(report_arg.removeprefix("xml:")).write_text("<checkstyle/>")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with mock.patch("adapters.detekt_adapter._find_detekt_jar", return_value=fake_jar):
+                with mock.patch("adapters.detekt_adapter.subprocess.run", side_effect=run_detekt):
+                    result = DetektAdapter().run(ctx)
+            self.assertEqual(result.status, "partial")
+            self.assertTrue(any("classpath" in note.get("note", "") for note in result.notes))
 
 
 class PMDParserTests(unittest.TestCase):

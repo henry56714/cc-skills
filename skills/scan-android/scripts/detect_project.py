@@ -36,6 +36,7 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import locale
 import os
@@ -117,13 +118,9 @@ def detect_project(
     repo = repo.resolve()
     notes: list[str] = []
     modules = _detect_modules(repo, notes)
-    flavors = _detect_flavors(repo, modules)
     android_config = _detect_android_config(repo, modules)
-    build_types = sorted({
-        value for module in android_config.values()
-        for value in module.get("build_types", [])
-    })
-    suggested = _suggest_lint_tasks(flavors, build_types)
+    flavors, build_types, variants_by_module, variant_gaps = _variant_facts(android_config)
+    suggested = _suggest_lint_tasks_by_module(variants_by_module)
 
     try:
         config_file = resolve_cli_path(repo, config_path, label="project config")
@@ -151,13 +148,9 @@ def detect_project(
     configured_lint_tasks = _string_list(config.get("lint_tasks"))
     if configured_modules:
         modules = configured_modules
-        flavors = _detect_flavors(repo, modules)
         android_config = _detect_android_config(repo, modules)
-        build_types = sorted({
-            value for module in android_config.values()
-            for value in module.get("build_types", [])
-        })
-        suggested = _suggest_lint_tasks(flavors, build_types)
+        flavors, build_types, variants_by_module, variant_gaps = _variant_facts(android_config)
+        suggested = _suggest_lint_tasks_by_module(variants_by_module)
     elif config.get("modules") not in (None, []) and not unsafe_configured_modules:
         notes.append("ignored invalid config.modules (expected array of strings)")
     if configured_lint_tasks:
@@ -167,8 +160,11 @@ def detect_project(
             notes.append("ignored unsafe config.lint_tasks entries: " + ", ".join(invalid_tasks))
         if valid_tasks:
             suggested = valid_tasks
+            variant_gaps = []
     elif config.get("lint_tasks") not in (None, []):
         notes.append("ignored invalid config.lint_tasks (expected array of strings)")
+    if variant_gaps:
+        notes.append("static Android variant detection incomplete: " + "; ".join(variant_gaps))
     source_sets = _detect_source_sets(repo, modules)
 
     default_excludes = list(DEFAULT_EXCLUDES)
@@ -193,7 +189,12 @@ def detect_project(
         "source_sets": source_sets,
         "android_config": android_config,
         "build_types": build_types,
-        "shipping_variants": _shipping_variants(flavors, build_types),
+        "shipping_variants": sorted({
+            variant for variants in variants_by_module.values() for variant in variants
+        }),
+        "shipping_variants_by_module": variants_by_module,
+        "variant_detection_complete": not variant_gaps,
+        "variant_detection_gaps": variant_gaps,
         "suggested_lint_tasks": suggested,
         "default_excludes": default_excludes,
         "extra_excludes": _string_list(config.get("extra_excludes")),
@@ -357,6 +358,34 @@ def _extract_block(text: str, keyword: str) -> str | None:
     return None
 
 
+def _extract_named_child_blocks(block: str) -> list[tuple[str, str]]:
+    """Extract direct Gradle DSL child blocks while skipping their interiors."""
+    start_re = re.compile(
+        r"(?m)^\s*(?:(?:create|maybeCreate|register)\s*\(\s*['\"]([A-Za-z][\w]*)['\"]\s*\)|"
+        r"([A-Za-z][\w]*))\s*\{"
+    )
+    result: list[tuple[str, str]] = []
+    position = 0
+    while match := start_re.search(block, position):
+        name = match.group(1) or match.group(2)
+        brace = block.find("{", match.start())
+        depth = 0
+        end = None
+        for index in range(brace, len(block)):
+            if block[index] == "{":
+                depth += 1
+            elif block[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = index
+                    break
+        if end is None:
+            break
+        result.append((name, block[brace + 1:end]))
+        position = end + 1
+    return result
+
+
 def _shipping_build_types(build_types: list[str] | None) -> list[str]:
     values = list(build_types or [])
     shipping = [
@@ -374,6 +403,86 @@ def _shipping_variants(flavors: list[str], build_types: list[str] | None) -> lis
     return [f"{flavor}{kind[:1].upper()}{kind[1:]}" for flavor in flavors for kind in types]
 
 
+def _module_shipping_variants(facts: dict) -> tuple[list[str], str | None]:
+    build_types = _shipping_build_types(facts.get("build_types", []))
+    if facts.get("product_flavor_detection_complete") is False:
+        return [], "productFlavors contains declarations that static parsing could not resolve"
+    raw_flavors = facts.get("product_flavors", [])
+    if not isinstance(raw_flavors, list) or not raw_flavors:
+        return build_types, None
+    flavors = [item for item in raw_flavors if isinstance(item, dict)]
+    dimensions = facts.get("flavor_dimensions", [])
+    if not isinstance(dimensions, list):
+        dimensions = []
+    dimensions = [str(value) for value in dimensions if str(value)]
+    if len(dimensions) == 1:
+        for flavor in flavors:
+            if not flavor.get("dimension"):
+                flavor["dimension"] = dimensions[0]
+    missing_dimension = [str(item.get("name", "")) for item in flavors if not item.get("dimension")]
+    if missing_dimension:
+        return [], "flavors missing a statically resolvable dimension: " + ", ".join(missing_dimension)
+    discovered_dimensions = list(dict.fromkeys(str(item["dimension"]) for item in flavors))
+    missing_declared = [value for value in dimensions if value not in discovered_dimensions]
+    if missing_declared:
+        return [], "declared flavor dimensions have no statically detected members: " + ", ".join(missing_declared)
+    ordered_dimensions = [value for value in dimensions if value in discovered_dimensions]
+    ordered_dimensions.extend(value for value in discovered_dimensions if value not in ordered_dimensions)
+    groups = [
+        [str(item["name"]) for item in flavors if item.get("dimension") == dimension]
+        for dimension in ordered_dimensions
+    ]
+    if not groups or any(not group for group in groups):
+        return [], "flavor dimension has no statically detected members"
+    variants = []
+    for combination in itertools.product(*groups):
+        flavor_name = combination[0] + "".join(
+            value[:1].upper() + value[1:] for value in combination[1:]
+        )
+        variants.extend(
+            f"{flavor_name}{kind[:1].upper()}{kind[1:]}" for kind in build_types
+        )
+    return variants, None
+
+
+def _variant_facts(
+    android_config: dict[str, dict],
+) -> tuple[list[str], list[str], dict[str, list[str]], list[str]]:
+    flavors: list[str] = []
+    build_types: list[str] = []
+    variants_by_module: dict[str, list[str]] = {}
+    gaps: list[str] = []
+    for module, facts in android_config.items():
+        build_types.extend(str(value) for value in facts.get("build_types", []))
+        flavors.extend(
+            str(item.get("name")) for item in facts.get("product_flavors", [])
+            if isinstance(item, dict) and item.get("name")
+        )
+        variants, gap = _module_shipping_variants(facts)
+        if gap:
+            gaps.append(f"{module}: {gap}")
+            variants_by_module[module] = []
+        else:
+            variants_by_module[module] = variants
+    return (
+        list(dict.fromkeys(flavors)),
+        sorted(set(build_types)),
+        variants_by_module,
+        gaps,
+    )
+
+
+def _suggest_lint_tasks_by_module(variants_by_module: dict[str, list[str]]) -> list[str]:
+    tasks: list[str] = []
+    for module, variants in variants_by_module.items():
+        prefix = "" if module in {"", "."} else ":" + module.replace("/", ":") + ":"
+        if not variants:
+            tasks.append(f"{prefix}lint")
+        for variant in variants:
+            tasks.append(f"{prefix}lint{variant[:1].upper()}{variant[1:]}")
+    return list(dict.fromkeys(tasks))
+
+
 def _suggest_lint_tasks(flavors: list[str], build_types: list[str] | None = None) -> list[str]:
     """Recommend release/shipping Lint tasks; every returned task is accounted for."""
     tasks: list[str] = []
@@ -389,7 +498,9 @@ def _suggest_lint_tasks(flavors: list[str], build_types: list[str] | None = None
 
 
 def _valid_gradle_task(task: str) -> bool:
-    return bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9:_-]*", task))
+    return bool(re.fullmatch(
+        r":?[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z][A-Za-z0-9_-]*)*", task
+    ))
 
 
 def _detect_android_config(repo: Path, modules: list[str]) -> dict[str, dict]:
@@ -435,6 +546,37 @@ def _detect_android_config(repo: Path, modules: list[str]) -> dict[str, dict]:
         if not build_types and re.search(r"com\.android\.(?:application|library)", text):
             build_types = ["debug", "release"]
         facts["build_types"] = list(dict.fromkeys(build_types))
+
+        flavor_dimensions: list[str] = []
+        for match in re.finditer(r"(?m)^\s*flavorDimensions\b([^\n]*)", text):
+            flavor_dimensions.extend(_QUOTED_RE.findall(match.group(1)))
+        facts["flavor_dimensions"] = list(dict.fromkeys(flavor_dimensions))
+        product_flavors: list[dict[str, str]] = []
+        flavor_block = _extract_block(text, "productFlavors")
+        flavor_detection_complete = not (
+            "productFlavors" in text and flavor_block is None
+        )
+        if flavor_block is not None:
+            for flavor_name, body in _extract_named_child_blocks(flavor_block):
+                if flavor_name in {"all", "configureEach", "create", "maybeCreate"}:
+                    continue
+                dimension_match = re.search(
+                    r"\bdimension\b\s*(?:=|\s)\s*['\"]([^'\"]+)['\"]", body
+                )
+                product_flavors.append({
+                    "name": flavor_name,
+                    "dimension": dimension_match.group(1) if dimension_match else "",
+                })
+            compact_flavor_block = re.sub(r"\s+", " ", flavor_block).strip()
+            if compact_flavor_block and not product_flavors:
+                flavor_detection_complete = False
+            if re.search(
+                r"\b(?:named|getByName|forEach|configureEach)\s*\(|\bfor\s*\(",
+                flavor_block,
+            ):
+                flavor_detection_complete = False
+        facts["product_flavors"] = product_flavors
+        facts["product_flavor_detection_complete"] = flavor_detection_complete
 
         signing_block = _extract_block(text, "signingConfigs") or ""
         signing_names = re.findall(r"create\s*\(\s*['\"]([A-Za-z][\w]*)['\"]", signing_block)

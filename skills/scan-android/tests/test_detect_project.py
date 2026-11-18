@@ -242,9 +242,10 @@ android {
   namespace 'example.release'
   compileSdk 36
   defaultConfig { applicationId 'example.app'; minSdk 23; targetSdk 35 }
+  flavorDimensions 'tier'
   productFlavors {
-    paid { }
-    free { }
+    paid { dimension 'tier' }
+    free { dimension 'tier' }
   }
   buildTypes {
     debug { }
@@ -267,9 +268,79 @@ android {
                 {"paidRelease", "paidStaging", "freeRelease", "freeStaging"},
             )
             self.assertTrue({
-                "lintPaidRelease", "lintPaidStaging",
-                "lintFreeRelease", "lintFreeStaging",
+                ":app:lintPaidRelease", ":app:lintPaidStaging",
+                ":app:lintFreeRelease", ":app:lintFreeStaging",
             } <= set(info["suggested_lint_tasks"]))
+
+    def test_multiple_flavor_dimensions_form_cross_product_variants(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            (repo / "app").mkdir()
+            (repo / "settings.gradle").write_text("include ':app'\n")
+            (repo / "app/build.gradle").write_text("""
+plugins { id 'com.android.application' }
+android {
+  flavorDimensions 'tier', 'region'
+  productFlavors {
+    free { dimension 'tier' }
+    paid { dimension 'tier' }
+    cn { dimension 'region' }
+    global { dimension 'region' }
+  }
+  buildTypes { release { } }
+}
+""")
+            info = dp.detect_project(repo)
+            self.assertEqual(
+                set(info["shipping_variants"]),
+                {"freeCnRelease", "freeGlobalRelease", "paidCnRelease", "paidGlobalRelease"},
+            )
+            self.assertEqual(
+                set(info["suggested_lint_tasks"]),
+                {
+                    ":app:lintFreeCnRelease", ":app:lintFreeGlobalRelease",
+                    ":app:lintPaidCnRelease", ":app:lintPaidGlobalRelease",
+                },
+            )
+            self.assertTrue(info["variant_detection_complete"])
+
+    def test_unparsed_product_flavors_fail_closed_to_module_lint(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            (repo / "app").mkdir()
+            (repo / "settings.gradle.kts").write_text('include(":app")\n')
+            (repo / "app/build.gradle.kts").write_text("""
+plugins { id("com.android.application") }
+android {
+  flavorDimensions += "tier"
+  productFlavors {
+    listOf("free", "paid").forEach { flavor -> create(flavor) }
+  }
+}
+""")
+            info = dp.detect_project(repo)
+            self.assertFalse(info["variant_detection_complete"])
+            self.assertEqual(info["suggested_lint_tasks"], [":app:lint"])
+            self.assertIn("productFlavors", info["variant_detection_gaps"][0])
+
+    def test_declared_dimension_without_detected_flavor_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            (repo / "app").mkdir()
+            (repo / "settings.gradle").write_text("include ':app'\n")
+            (repo / "app/build.gradle").write_text("""
+plugins { id 'com.android.application' }
+android {
+  flavorDimensions 'tier', 'region'
+  productFlavors {
+    free { dimension 'tier' }
+  }
+}
+""")
+            info = dp.detect_project(repo)
+            self.assertFalse(info["variant_detection_complete"])
+            self.assertEqual(info["suggested_lint_tasks"], [":app:lint"])
+            self.assertIn("region", info["variant_detection_gaps"][0])
 
 
 class SampleRepoIntegration(unittest.TestCase):

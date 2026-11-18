@@ -13,7 +13,7 @@ description: 扫描 Android 源码仓库中的安全、稳定性、隐私、性�
 
 每次覆盖，不维护历史 ledger。只读目标源码；除 `.scan/` 产物和用户显式授权的 Gradle Lint 外，不执行目标仓库代码。
 
-默认只纳入生产源码、Manifest、资源、安全配置、构建脚本与 JNI；排除 `.cxx`、`.externalNativeBuild`、`CMakeFiles`、`build/generated`、测试、IDE 配置、`local.properties` 和文档示例。测试、规格和文档只进入 `context_scope.txt`，供逻辑审查提炼不变量；finding 必须落在生产源码。只有调用方明确审阅并信任项目配置后，`include_documentation=true` 才把 docs 纳入工具 scope；AI hunter 仍不把文档示例作为 finding。
+默认只纳入生产源码、Manifest、资源、安全配置、构建脚本与 JNI；排除 `.cxx`、`.externalNativeBuild`、`CMakeFiles`、`build/generated`、`test/tests/androidTest/integrationTest/testFixtures`、IDE 配置、`local.properties` 和文档示例。测试、规格和文档只进入 `context_scope.txt`，供逻辑审查提炼不变量；finding 必须落在生产源码。只有调用方明确审阅并信任项目配置后，`include_documentation=true` 才把 docs 纳入工具 scope；AI hunter 仍不把文档示例作为 finding。
 
 ## 边界
 
@@ -90,9 +90,9 @@ python3 <SKILL_DIR>/scripts/run_engines.py --repo-root . --scope-files .scan/tmp
 把完整 stdout 保存为 `.scan/tmp/engine-results.json`。默认引擎：
 
 - Semgrep：固定版本、本地 Android 规则与 taint 候选；verifier 读取 source/sink 重建并核实路径。在线 registry 默认关闭，只有调用方 `--allow-network-rules` 可开启；仓库配置不能授权联网，受信配置也只能在受限 `p/...` ID 中覆盖 pack。
-- Detekt：Kotlin。
+- Detekt：Kotlin。source-only CLI 没有 Android 变体 classpath，依赖类型解析的规则不会运行，因此标记 partial 并保留语法规则候选，不能冒充完整 Kotlin 语义扫描。
 - PMD：Java。
-- Android Lint：默认不执行 Gradle；若仓库已有 `lint-results*.xml`，只读解析候选并把 Lint 标为 partial（无法证明新鲜度/变体）。只有用户信任仓库并对本次调用显式授权时才加 `--allow-build-execution`；仓库配置中的任何字段都不能授权执行。授权后对探测到的全部发布/shipping 变体任务逐项执行并记账，不能首个成功即停止。
+- Android Lint：默认不执行 Gradle；若仓库已有 `lint-results*.xml`，只读解析候选并把 Lint 标为 partial（无法证明新鲜度/变体）。只有用户信任仓库并对本次调用显式授权时才加 `--allow-build-execution`；仓库配置中的任何字段都不能授权执行。授权后按模块和 flavor dimension 组合探测全部发布/shipping 变体，逐项执行并记账，不能首个成功即停止；每个任务的新报告要在下一任务可能覆盖同一路径前立即摄取。静态无法确定 dimension/variant 时保持 partial，或由调用方审阅后用受信 `lint_tasks` 明确任务。
 
 PMD 默认保留 Error Prone、Multithreading、Security 规则候选，包括空值、控制流、资源释放和并发正确性；style/performance advisory 以 `suppressed/suppression_summary` 明确记账，不静默消失。只有受信项目策略设置 `pmd_include_advisories=true` 才把 advisory 也送入 verifier。
 
@@ -166,6 +166,8 @@ python3 <SKILL_DIR>/scripts/build_verify_batches.py --repo-root . --input .scan/
 
 脚本为每条输入加入稳定 `candidate_id` 与 provenance（工具引擎或 hunter batch/sample），并优先按 hunter 的 `root_cause_hint` 聚拢跨规则/跨文件疑似同根因候选，再按同规则/同定位聚拢。Verifier 必须回传这些字段，并独立核实 hint。
 
+真实扫描中，脚本会根据当前 run manifest、Hunter coverage、采样数和 gap-audit coverage 推导候选生产者的精确输入集合；工具、任一 Hunter 样本或任一 gap-auditor 结果缺失/额外时拒绝构造批次。Merge 会再次重算该集合，不能用内部自洽的输入子集制造 complete。
+
 ### 6. 独立验证
 
 读取 `agents/verifier.md` 与 `rules/ai/hunting.md`。为每个 `verify_batch_N.json` 启动独立 verifier，将严格 JSON 对象保存为 `.scan/tmp/verified_batch_N.json`。
@@ -173,10 +175,12 @@ python3 <SKILL_DIR>/scripts/build_verify_batches.py --repo-root . --input .scan/
 Verifier 输出必须带完整性回执：
 
 ```json
-{"batch":0,"candidates_input":12,"candidates_adjudicated":12,"false_positive_count":11,"false_positive_ids":["..."],"duplicates_merged_count":1,"confirmed":[],"needs_review":[]}
+{"batch":0,"verification_complete":true,"candidates_input":1,"candidates_adjudicated":1,"false_positive_count":1,"false_positive_ids":["candidate-id-1"],"false_positive_details":[{"candidate_id":"candidate-id-1","reason":"可靠缓解成立","evidence":[{"file":"app/Foo.kt","line":10,"message":"sink 前校验受信 host","snippet":"require(host in trustedHosts)"}]}],"duplicates_merged_count":0,"confirmed":[],"needs_review":[]}
 ```
 
 四类计数之和必须覆盖输入候选；所有 finding 的 `source_candidate_ids` 与 `false_positive_ids` 必须互斥并精确分区全部输入 ID。`merge_findings.py` 还会核对候选输入/Verifier 批次哈希与 provenance，防止 verifier 用总数掩盖静默漏处理或分批后产物被替换。
+
+每个 false positive 还必须返回与 candidate ID 对应的结构化排除理由、真实源码位置及可在该文件原样找到的缓解证据 snippet。Confirmed/needs-review 的主定位、end line、dataflow/origin 节点必须落在当前仓库文件有效行内；数据流节点必须有非空 message。无效模型定位会令合并失败，不能进入正式报告。
 
 - confirmed：真实可达、无缓解且证据完整。
 - needs_review：有实质线索，但缺 merged manifest、动态分派目标、外部契约、终端 source 或其他关键证据。
@@ -194,7 +198,7 @@ Verifier 进程失败、输出无法解析或某批未返回时，不能丢掉�
 python3 <SKILL_DIR>/scripts/fallback_verify.py --input .scan/tmp/verify_batch_N.json --output .scan/tmp/verified_batch_N.json --reason '<失败原因>' --language <zh|en>
 ```
 
-脚本会把该批所有候选无损转入 `needs_review`，保留 candidate_id/provenance，并使用 `verifier-failed-unresolved` 根因；然后继续其他批。
+脚本会把该批所有候选无损转入 `needs_review`，保留 candidate_id/provenance，并使用 `verifier-failed-unresolved` 根因；然后继续其他批。Fallback 会写 `verification_complete=false`，因此即使候选无损保留，最终扫描仍必须是 incomplete。
 
 条件触发类（外部数据流、主线程、Context 生命周期、组件导出/IPC）confirmed 必须带 `dataflow_path` 或 `origin_trace`。导航结果只作线索，每跳回读源码确认。
 
@@ -211,10 +215,11 @@ python3 <SKILL_DIR>/scripts/render_report.py --engine-results .scan/tmp/engine-r
 - 缺 root_cause 的兼容输入仅做精确 file/line/category/rule 去重，并在统计中暴露；
 - 保留同一行不同 root cause；合并时保留全部 `related_locations/source_candidate_ids/provenance`；
 - 同一根因同时出现在 confirmed/needs-review 时由 confirmed 胜出并显式计数；
+- 同一根因冲突时仍把 needs-review 的 candidate IDs、provenance、缺失证据和复核理由并入 confirmed 的冲突证据，不能静默丢失；
 - 将缺 origin 的条件触发 confirmed 移入 needs-review，而不是丢弃；
 - 原子覆盖两个机器可读结果。
 
-它还会对照 `verify_coverage.json` 拒绝缺失或额外的 verifier 批次，并实时重跑 Hunter/gap-audit coverage 检查，不只相信已有 `ok=true`；实际采样数、批大小和 token 预算必须等于 run manifest 固化的有效策略。Verifier 的 finding `source_candidate_ids` 与 `false_positive_ids` 必须互斥且精确分割全部输入候选。成功回执绑定 engine、关系图、两轮检测、verifier 输入/输出、被审生产源码和最终 JSON 的 SHA-256，并绑定当前 skill/prompt/rule/query 指纹。缺任一输入会非零退出。合并后任一绑定产物、源码或 skill 执行语义发生变化，都必须重新生成作用域、验证和合并。
+它还会对照 `verify_coverage.json` 拒绝缺失或额外的 verifier 批次，并实时重跑 Hunter/gap-audit coverage 检查，不只相信已有 `ok=true`；实际采样数、批大小和 token 预算必须等于 run manifest 固化的有效策略。Verifier 的 finding `source_candidate_ids` 与 `false_positive_ids` 必须互斥且精确分割全部输入候选。成功回执绑定 engine、关系图、两轮检测、verifier 输入/输出、被审生产源码和最终 JSON 的 SHA-256，并绑定当前 skill/prompt/rule/query 指纹。候选批次缺失、候选交接不完整或 Verifier 输出结构无效时不生成新结果；若这些结构已完整但更宽的覆盖/指纹回执失败，则保留已判定 JSON、返回非零并标记 incomplete。合并后任一绑定产物、源码或 skill 执行语义发生变化，都必须重新生成作用域、验证和合并。
 
 渲染步骤会强制读取 engine-results、Hunter coverage、gap-audit coverage、verify coverage 与带同一 run ID 的 merge receipt；任一缺失/无效都会把最终状态标为 incomplete，禁止产生“AI 未运行但 complete”的假完成报告。检查四个最终产物都存在。报告头必须保留 complete/partial/failed/skipped/not_applicable、suppressed、截断和 coverage gap；`run_manifest.json` 必须由渲染步骤写入实际模型、引擎统计、阶段状态、结束时间和结果计数。模型 ID 不可得时自动写 `unknown`。
 

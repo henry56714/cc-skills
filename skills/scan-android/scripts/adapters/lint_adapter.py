@@ -6,6 +6,7 @@ Android Lint 对 manifest / 资源 / API 使用有最精准的感知能力。
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -102,7 +103,7 @@ class LintAdapter(EngineAdapter):
                 result.status = "failed"
                 result.unavailable_reason = "没有可只读解析的 Lint XML"
                 return result
-            _populate_from_reports(result, reports, ctx)
+            result.rules_run = len(_populate_from_reports(result, reports, ctx))
             # Existing reports may represent a different variant or stale source.
             # Retain their high-value findings but never claim complete coverage.
             result.status = "partial"
@@ -127,15 +128,29 @@ class LintAdapter(EngineAdapter):
             return result
 
         lint_tasks = ctx.detect_info.get("suggested_lint_tasks", ["lintRelease", "lint"])
+        if ctx.detect_info.get("variant_detection_complete") is False:
+            result.status = "partial"
+            result.notes.append({
+                "engine": self.name,
+                "note": (
+                    "静态 Gradle 解析无法完整确定 shipping variants；"
+                    "运行模块 lint fallback，但不宣称变体覆盖完整"
+                ),
+                "gaps": ctx.detect_info.get("variant_detection_gaps", []),
+            })
         if not isinstance(lint_tasks, list):
             lint_tasks = []
         unsafe_tasks = [
             str(task) for task in lint_tasks
-            if not isinstance(task, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9:_-]*", task)
+            if not isinstance(task, str) or not re.fullmatch(
+                r":?[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z][A-Za-z0-9_-]*)*", task
+            )
         ]
         lint_tasks = [
             task for task in lint_tasks
-            if isinstance(task, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9:_-]*", task)
+            if isinstance(task, str) and re.fullmatch(
+                r":?[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z][A-Za-z0-9_-]*)*", task
+            )
         ]
         if unsafe_tasks:
             result.status = "partial"
@@ -147,15 +162,13 @@ class LintAdapter(EngineAdapter):
         ran_tasks: list[str] = []
         tasks_with_reports: list[str] = []
         tasks_without_reports: list[str] = []
-        xml_reports: list[Path] = []
+        lint_rules_seen: set[str] = set()
         task_succeeded_without_report = False
 
         for task in lint_tasks:
             launcher = [str(gradlew)] if os.access(gradlew, os.X_OK) else ["bash", str(gradlew)]
             cmd = launcher + [task, "--no-daemon", "--continue"]
-            before = {
-                p: p.stat().st_mtime_ns for p in _discovered_reports(ctx.repo)
-            }
+            before = _report_snapshots(_discovered_reports(ctx.repo))
             try:
                 ran_tasks.append(task)
                 proc = subprocess.run(
@@ -166,14 +179,17 @@ class LintAdapter(EngineAdapter):
                     cwd=str(ctx.repo),
                 )
                 reports = _discovered_reports(ctx.repo)
+                after = _report_snapshots(reports)
                 fresh = [
                     p for p in reports
-                    if p not in before or p.stat().st_mtime_ns > before[p]
+                    if p not in before or after.get(p) != before[p]
                 ]
                 # Lint 发现问题时可能非零退出，但会写出报告；无新报告的失败 task 继续尝试。
                 if fresh:
                     tasks_with_reports.append(task)
-                    xml_reports.extend(fresh)
+                    # Parse immediately: subsequent variant tasks commonly
+                    # overwrite the same lint-results XML path.
+                    lint_rules_seen.update(_populate_from_reports(result, fresh, ctx))
                     continue
                 if proc.returncode == 0:
                     task_succeeded_without_report = True
@@ -208,7 +224,7 @@ class LintAdapter(EngineAdapter):
             )
             return result
 
-        _populate_from_reports(result, sorted(set(xml_reports)), ctx)
+        result.rules_run = len(lint_rules_seen)
         if tasks_without_reports or unsafe_tasks:
             result.status = "partial"
         result.notes.append({
@@ -256,7 +272,22 @@ def _discovered_reports(repo: Path) -> list[Path]:
     return sorted(dict.fromkeys(reports))
 
 
-def _populate_from_reports(result: AdapterResult, reports: list[Path], ctx: ScanContext) -> None:
+def _report_snapshots(reports: list[Path]) -> dict[Path, tuple[int, int, str]]:
+    """Bind report freshness to content as well as filesystem timestamps."""
+    snapshots: dict[Path, tuple[int, int, str]] = {}
+    for path in reports:
+        try:
+            stat = path.stat()
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        snapshots[path] = (stat.st_mtime_ns, stat.st_size, digest)
+    return snapshots
+
+
+def _populate_from_reports(
+    result: AdapterResult, reports: list[Path], ctx: ScanContext,
+) -> set[str]:
     scope_set = set(ctx.scope_files)
     rules_seen: set[str] = set()
     for report_path in reports:
@@ -270,9 +301,9 @@ def _populate_from_reports(result: AdapterResult, reports: list[Path], ctx: Scan
                 "engine": "lint",
                 "note": f"lint 报告 {report_path.name} 解析失败: {exc}",
             })
-    result.rules_run = len(rules_seen)
     # Lint XML contains triggered issue ids only, not the configured registry.
     result.rules_total = 0
+    return rules_seen
 
 
 def _parse_lint_xml(

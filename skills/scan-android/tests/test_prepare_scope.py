@@ -46,6 +46,13 @@ class PrepareScopeTests(unittest.TestCase):
             ("app/Old.kt", False), ("app/Copy.kt", False),
             ("app/Before.kt", True), ("app/After.kt", False),
         ])
+        parsed_z = ps._parse_git_name_status_z(
+            b"C100\0app/Old.kt\0app/Copy.kt\0R100\0app/Before.kt\0app/After.kt\0"
+        )
+        self.assertEqual(parsed_z, [
+            ("app/Old.kt", False), ("app/Copy.kt", False),
+            ("app/Before.kt", True), ("app/After.kt", False),
+        ])
 
     def test_full_includes_source_types_and_excludes_build(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -65,6 +72,50 @@ class PrepareScopeTests(unittest.TestCase):
             self.assertNotIn(".vscode/settings.json", scope)
             self.assertNotIn("local.properties", scope)
             self.assertEqual(result["mode"], "full")
+
+    def test_test_and_spec_directories_are_context_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._repo(repo)
+            for rel in (
+                "tests/Unsafe.java", "app/src/integrationTest/Fake.kt",
+                "app/src/testFixtures/Factory.kt", "doc/Example.java",
+            ):
+                path = repo / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("class ContextOnly {}\n")
+            ps.prepare_scope(
+                repo, diff_ref=None, full=True, module=None, globs=[], impact_depth=2,
+                impact=True, out_dir=repo / ".scan/tmp",
+            )
+            scope = set((repo / ".scan/tmp/scope.txt").read_text().splitlines())
+            context = set((repo / ".scan/tmp/context_scope.txt").read_text().splitlines())
+            self.assertFalse(scope & {
+                "tests/Unsafe.java", "app/src/integrationTest/Fake.kt",
+                "app/src/testFixtures/Factory.kt", "doc/Example.java",
+            })
+            self.assertTrue({
+                "tests/Unsafe.java", "app/src/integrationTest/Fake.kt",
+                "app/src/testFixtures/Factory.kt", "doc/Example.java",
+            } <= context)
+
+    def test_diff_handles_non_ascii_source_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            source = repo / "中文.java"
+            source.write_text("class Example {}\n")
+            subprocess.run(["git", "add", "中文.java"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "fixture"], cwd=repo, check=True)
+            source.write_text("class Example { int changed; }\n")
+            result = ps.prepare_scope(
+                repo, diff_ref="HEAD", full=False, module=None, globs=[], impact_depth=2,
+                impact=True, out_dir=repo / ".scan/tmp",
+            )
+            self.assertEqual(result["direct_files"], 1)
+            self.assertIn("中文.java", (repo / ".scan/tmp/scope.txt").read_text().splitlines())
 
     def test_documentation_can_be_explicitly_included_for_tool_scope_only(self):
         with tempfile.TemporaryDirectory() as tmp:

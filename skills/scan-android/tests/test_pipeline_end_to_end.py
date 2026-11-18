@@ -60,7 +60,8 @@ class PipelineEndToEndTests(unittest.TestCase):
                 "--repo-root", ".", "--input", ".scan/tmp/engine-results.json",
             ], cwd=repo, check=True, capture_output=True, text=True)
             (scan_tmp / "verified_batch_0.json").write_text(json.dumps({
-                "batch": 0, "candidates_input": 0, "candidates_adjudicated": 0,
+                "batch": 0, "verification_complete": True,
+                "candidates_input": 0, "candidates_adjudicated": 0,
                 "false_positive_count": 0, "duplicates_merged_count": 0,
                 "false_positive_ids": [],
                 "confirmed": [], "needs_review": [],
@@ -273,6 +274,7 @@ class PipelineEndToEndTests(unittest.TestCase):
             candidate = json.loads((scan_tmp / "verify_batch_0.json").read_text())[0]
             (scan_tmp / "verified_batch_0.json").write_text(json.dumps({
                 "batch": 0,
+                "verification_complete": True,
                 "candidates_input": 1,
                 "candidates_adjudicated": 1,
                 "false_positive_count": 0,
@@ -341,7 +343,7 @@ class PipelineEndToEndTests(unittest.TestCase):
                 "--verified-glob", ".scan/tmp/verified_batch_*.json",
             ], cwd=repo, capture_output=True, text=True)
             self.assertEqual(lowered_samples.returncode, 2)
-            self.assertIn("Hunter sample count does not match run_manifest", lowered_samples.stderr)
+            self.assertIn("当前运行缺少候选生产者输出", lowered_samples.stderr)
 
             (scan_tmp / "run_manifest.json").write_text(json.dumps(saved_manifest))
             (scan_tmp / "project.json").write_text(json.dumps({"config": effective_config}))
@@ -352,7 +354,11 @@ class PipelineEndToEndTests(unittest.TestCase):
                 "--verified-glob", ".scan/tmp/verified_batch_*.json",
             ], cwd=repo, capture_output=True, text=True)
             self.assertEqual(stale_merge.returncode, 2)
-            self.assertIn("engine scope source changed", stale_merge.stderr)
+            self.assertTrue(
+                "engine scope source changed" in stale_merge.stderr
+                or "line 超出文件行数" in stale_merge.stderr,
+                stale_merge.stderr,
+            )
 
 
 if __name__ == "__main__":

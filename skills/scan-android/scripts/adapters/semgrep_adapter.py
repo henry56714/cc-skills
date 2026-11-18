@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -276,36 +277,24 @@ def _contextual_suppression(candidate: Candidate, repo: Path) -> str:
     compact = re.sub(r"\s+", "", snippet)
     if candidate.rule_id == "R-SG-060":
         try:
-            manifest = (repo / candidate.file).read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            root = ET.parse(repo / candidate.file).getroot()
+        except (OSError, ET.ParseError):
             return ""
-        if "android.permission.ACCESS_COARSE_LOCATION" in manifest:
+        android_name = "{http://schemas.android.com/apk/res/android}name"
+        if any(
+            element.tag == "uses-permission"
+            and element.get(android_name) == "android.permission.ACCESS_COARSE_LOCATION"
+            for element in root.iter()
+        ):
             return "fine-coarse-permission-pair-present"
     if candidate.rule_id in {"R-SG-017", "R-SG-023"} and re.search(
         r"registerReceiver\(null,", compact,
     ):
         return "sticky-broadcast-null-receiver"
-    if candidate.rule_id != "R-SG-023":
-        return ""
-    match = re.search(
-        r"\b(registerListener|registerContentObserver|addCallback|addListener)\s*\(\s*([A-Za-z_]\w*)",
-        snippet,
-    )
-    if not match:
-        return ""
-    inverse = {
-        "registerListener": "unregisterListener",
-        "registerContentObserver": "unregisterContentObserver",
-        "addCallback": "removeCallback",
-        "addListener": "removeListener",
-    }[match.group(1)]
-    try:
-        text = (repo / candidate.file).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    arg = re.escape(match.group(2))
-    if re.search(rf"\bfinally\s*\{{[\s\S]*?\b{inverse}\s*\(\s*{arg}\b", text):
-        return "paired-release-in-finally"
+    # Do not suppress listener candidates merely because an inverse call with
+    # the same variable name appears somewhere in the file.  Proving pairing
+    # requires the same object, lifecycle and control-flow path; the verifier
+    # owns that adjudication.
     return ""
 
 

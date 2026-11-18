@@ -142,6 +142,19 @@ class DetektAdapter(EngineAdapter):
                 result.status = "failed"
                 result.notes.append({"engine": self.name, "note": f"XML 报告解析失败: {e}"})
 
+        if result.status != "failed":
+            # CLI --jvm-target alone does not enable Detekt type resolution;
+            # Android needs the variant compilation classpath.  Keep syntax
+            # findings, but expose the missing semantic rules as a coverage gap.
+            result.status = "partial"
+            result.notes.append({
+                "engine": self.name,
+                "note": (
+                    "Detekt CLI 未提供 Android 变体 classpath；需要类型解析的规则未运行，"
+                    "现有语法规则候选已保留"
+                ),
+            })
+
         return result
 
 
