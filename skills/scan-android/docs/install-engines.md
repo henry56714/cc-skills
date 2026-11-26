@@ -9,10 +9,9 @@ scan-android 只扫描 Android 源码仓库。它不安装或调用 APK/AAB 反�
 | Android/通用 AST 与 taint 候选 | Semgrep | 固定版本 pip venv | `~/.scan-android/venv/` |
 | Kotlin 静态分析 | Detekt | 固定版本 JAR | `~/.scan-android/tools/detekt/` |
 | Java 静态分析 | PMD | 固定版本 ZIP | `~/.scan-android/tools/pmd/` |
-| 语法级 RepoMap/导航 | tree-sitter + language pack | 固定版本独立 venv | `~/.scan-android/repomap-venv/` |
 | Android 官方源码检查 | Android Lint | 目标仓库 Gradle wrapper | 不安装 |
 
-Python 编排脚本需要 Python 3.9+。Semgrep 与 tree-sitter 的隔离环境需要 Python 3.10+；安装器会自动寻找合适解释器。Detekt、PMD 和已授权的 Lint 需要 Java 11+。
+Python 编排脚本需要 Python 3.9+。Semgrep 的隔离环境需要 Python 3.10+；安装器会自动寻找合适解释器。Detekt、PMD 和已授权的 Lint 需要 Java 11+。
 
 ## 推荐方式：先只读预检，再显式授权安装
 
@@ -45,7 +44,6 @@ python3 scripts/tools/installer.py --status
 python3 scripts/tools/installer.py --install semgrep
 python3 scripts/tools/installer.py --install detekt
 python3 scripts/tools/installer.py --install pmd
-python3 scripts/tools/installer.py --install repomap
 ```
 
 安装器只接受它管理的固定版本，不使用 PATH 中版本不明的 Semgrep/PMD。PMD ZIP 会在解压前检查路径穿越，Detekt JAR 会校验归档格式。
@@ -94,22 +92,11 @@ python3 <SKILL_DIR>/scripts/run_engines.py \
 此时还要传 `--trust-project-config`。配置只能选择受限的 `p/...` ID，
 不能授权联网。registry 内容可能变化；报告会记录实际规则来源。
 
-## 导航层
-
-tree-sitter 提供 Java/Kotlin 的语法级定义、引用、层级和聚焦 RepoMap；不可用时回退纯标准库 `source-nav`。两者都是名义级导航，不解析重载、接收者类型、动态分派或反射，verifier 必须逐跳读取源码确认。
-
-可强制使用回退层：
-
-```bash
-export SCAN_ANDROID_NAV_BACKEND=source
-```
-
 ## 路径覆盖
 
 ```bash
 export SCAN_ANDROID_VENV_DIR=/shared/scan-android/venv
 export SCAN_ANDROID_TOOLS_DIR=/shared/scan-android/tools
-export SCAN_ANDROID_REPOMAP_VENV=/shared/scan-android/repomap-venv
 ```
 
 这些目录必须是可信、可写且专用于 scan-android 的位置。

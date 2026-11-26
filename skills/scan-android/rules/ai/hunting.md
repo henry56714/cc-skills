@@ -46,7 +46,7 @@
 | `R-AI-025` | **旧 API 的 Uri 校验绕过**：域名校验在低 `minSdkVersion` 下失效——`\\@` 反斜杠绕过（API<25，`https://attacker.com\@trusted.com`）、HierarchicalUri 反射使 `getHost()` 与实际加载不一致（API<28）。**结合 `minSdkVersion` 判断校验是否在目标版本可被绕**。 |
 | `R-AI-048` | **WebMessage/桥接边界错误**：`WebMessagePort`、`postWebMessage`、`addWebMessageListener` 或 JS bridge 的 origin allowlist 过宽/可绕，或受信页面能被重定向到不受信 origin 后仍保留高权限桥。 |
 
-> **WebView 组 FP 提示：** ① `loadUrl` 实参是**硬编码常量/`BuildConfig` 注入**（来源不可控）= FP；② 校验同时核对了 `scheme` 白名单（仅 `https`）+ host = 已防护；③ `setJavaScriptEnabled(false)` 或根本未开 JS 时，多数 XSS 类不成立；④ `WebViewAssetLoader`/`androidx.webkit` 受控加载本地资源 = 合理。**条件触发：URL/baseUrl/scheme 的可控性必须用 `nav_tools.py --action trace-origin` 追到源头**（Intent/网络=真，常量=FP），同 §通用 FP 提示。
+> **WebView 组 FP 提示：** ① `loadUrl` 实参是**硬编码常量/`BuildConfig` 注入**（来源不可控）= FP；② 校验同时核对了 `scheme` 白名单（仅 `https`）+ host = 已防护；③ `setJavaScriptEnabled(false)` 或根本未开 JS 时，多数 XSS 类不成立；④ `WebViewAssetLoader`/`androidx.webkit` 受控加载本地资源 = 合理。**条件触发：URL/baseUrl/scheme 的可控性须从使用行逐跳核对赋值与调用实参**（Intent/网络=真，常量=FP），同 §通用 FP 提示。
 
 ## Android 平台、IPC 与版本语义
 
@@ -141,7 +141,7 @@
 
 ## 通用 FP 提示（压假阳性，对所有条目适用）
 
-- **条件触发型缺陷必须回溯到源头（不是一跳）**：缺陷只有在上游源头成立时才发生的（静态单例持有 Context、主线程阻塞、越权数据流…），**仅凭 sink 处的模式不算成立**。关键值常**层层透传**，必须用 `nav_tools.py --action trace-origin` 沿**整条调用链**把它追到终端源头——例如静态 Context 泄漏要把 `init()` 的 Context 实参一路追到 `Application`（不泄漏）还是 `Activity/Service/View`（真泄漏）。验证阶段对这类缺陷以 nav_tools（默认 tree-sitter AST 精确调用导航，source-nav 兜底）逐跳回溯取证为准（数据流类辅以 Semgrep taint + 人工追源；见 `agents/verifier.md`「条件触发型规则」「调用链取证工具」两节）。
+- **条件触发型缺陷须核实值的来源**。例如单例保存 Context 时，逐跳核对传给 `init()` 的对象及途中转换，区分 Application 和 Activity 等短生命周期对象。取证要求见 `agents/verifier.md` 的「调用链与数据流取证」。
 - **资源"责任转移"**：方法把 `Cursor`/`Stream` **返回给调用方**时，关闭责任已转移——抽查调用点再判，不要在定义处误报未关闭。
 - **缓解上下文**：外层 `try-finally`、null 保护、`@WorkerThread`/`@MainThread` 注解、`BuildConfig.DEBUG` 门控、LRU/定期清理（对无界缓存）——命中但有缓解 = 假阳性。
 - **主线程重活需回溯调用链**：阻塞操作要确认**确实在主线程被调**（回溯到 `onClick`/生命周期/`onReceive`/`Handler(mainLooper)`），否则是后台线程上的合理调用。

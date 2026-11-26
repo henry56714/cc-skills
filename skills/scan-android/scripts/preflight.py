@@ -23,7 +23,6 @@ stdout JSON:
         {"name": "venv",           "status": "fixed",   "detail": "/path/to/venv"},
         {"name": "semgrep",        "status": "fixed",   "detail": "/path/to/semgrep"},
         {"name": "detekt",         "status": "fixed",   "detail": "/path/to/detekt.jar"},
-        {"name": "repomap",        "status": "fixed",   "detail": "/path/to/repomap-venv"},
         {"name": "gradle_wrapper", "status": "ok",      "detail": "./gradlew"},
         {"name": "git",            "status": "ok",      "detail": "git 2.39.3"}
       ],
@@ -45,7 +44,6 @@ status 值语义:
 引擎预检范围规则（excluded_engines 中的引擎 → 工具 skip，不参与中断判定）:
     • venv / semgrep / detekt / pmd — 只在 --install-missing 后安装；失败为 warning
     • lint                       — 仅在明确允许 Gradle 执行时启用
-    • repomap                    — tree-sitter 语法索引；失败回退 source-nav
     • gradle_wrapper             — 仅在 Lint 已授权时检查
     • java                       — Detekt/PMD/Lint 依赖；缺失为 warning
     • git                        — 仅检测，软依赖（仅影响 --diff，不阻塞）
@@ -55,7 +53,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -75,8 +72,6 @@ from tools.installer import (  # noqa: E402  (依赖上方 sys.path.insert)
     _DETEKT_VERSION,
     _PMD_VERSION,
     _SEMGREP_VERSION,
-    _TREE_SITTER_LANGUAGE_PACK_VERSION,
-    _TREE_SITTER_VERSION,
     _python_version_ok,
     _venv_package_version,
     _venv_python,
@@ -87,8 +82,6 @@ from tools.installer import (  # noqa: E402  (依赖上方 sys.path.insert)
     ensure_detekt,
     ensure_pmd,
     find_pmd,
-    ensure_repomap_venv,
-    REPOMAP_VENV_DIR,
 )
 from lib_scan import effective_excluded_engines, resolve_cli_path  # noqa: E402
 
@@ -234,41 +227,6 @@ def _detect_pmd(pmd_needed: bool) -> CheckResult:
     )
 
 
-def _detect_repomap_venv(repo_root: Path) -> CheckResult:
-    """tree-sitter 语法索引层（调用方选择 auto/treesitter 时启用）。
-
-    tree-sitter + tree-sitter-language-pack 装在独立 venv（~/.scan-android/repomap-venv/，
-    比照 semgrep 隔离）。用于 hunter 的 RepoMap（签名骨架 + PageRank + 跨文件关系）与 verifier
-    的语法级导航。**永不阻塞**——venv/包缺失则地图降级、导航自动回退 source-nav（纯标准库）。"""
-    pref = (os.environ.get("SCAN_ANDROID_NAV_BACKEND") or "").strip().lower()
-    if pref == "source":
-        return CheckResult(
-            "repomap", "skip",
-            "调用方 SCAN_ANDROID_NAV_BACKEND=source（纯标准库，无需 tree-sitter）",
-        )
-    venv_py = REPOMAP_VENV_DIR / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    if venv_py.exists():
-        # 校验包可导入
-        try:
-            version_check = (
-                "import importlib.metadata as m, tree_sitter, tree_sitter_language_pack; "
-                f"assert m.version('tree-sitter') == {_TREE_SITTER_VERSION!r}; "
-                "assert m.version('tree-sitter-language-pack') == "
-                f"{_TREE_SITTER_LANGUAGE_PACK_VERSION!r}"
-            )
-            r = subprocess.run([str(venv_py), "-c", version_check],
-                               capture_output=True, timeout=30)
-            if r.returncode == 0:
-                return CheckResult("repomap", "ok", f"{REPOMAP_VENV_DIR}（tree-sitter 语法索引）")
-        except Exception:
-            pass
-    return CheckResult(
-        "repomap", "missing",
-        f"尚未就绪: {REPOMAP_VENV_DIR}（tree-sitter 语法索引；非阻塞，缺失则地图降级、导航回退 source-nav）",
-        can_auto_install=True, is_hard_required=False,
-    )
-
-
 def _detect_gradle_wrapper(gradle_needed: bool, repo_root: Path) -> CheckResult:
     """gradlew：Lint 依赖它。"""
     if not gradle_needed:
@@ -315,7 +273,6 @@ def _detect_all(
         _detect_semgrep(semgrep_needed),
         _detect_detekt(detekt_needed),
         _detect_pmd(pmd_needed),
-        _detect_repomap_venv(repo_root),
         _detect_gradle_wrapper(gradle_needed, repo_root),
         _detect_git(),
     ]
@@ -344,9 +301,6 @@ def _try_install(name: str) -> tuple[bool, str]:
         elif name == "pmd":
             path, _ = ensure_pmd()
             return True, path
-        elif name == "repomap":
-            path = ensure_repomap_venv()
-            return True, str(path)
         else:
             return False, f"不支持自动安装: {name}"
     except Exception as e:

@@ -15,12 +15,13 @@
   reports/needs-review.md
   tmp/run_manifest.json       当前运行的可复现性事实；不跨扫描累计
   tmp/relation_graph.json     source-only Android 文件关系及边证据
-  tmp/repo_map_N.meta.json    每批导航后端、降级、未索引文件与地图哈希
   tmp/hunt_perspective_coverage.json
   tmp/gap_audit_plan.json
   tmp/gap_audit_coverage.json 第二位检测者的漏报审计完整性回执
-  tmp/                        可重建的作用域、候选、批次、地图与覆盖率文件
+  tmp/                        可重建的作用域、候选、批次与覆盖率文件
 ```
+
+增量范围合并 Android 文件结构邻居与 Java/Kotlin 的文本匹配结果。文本匹配从差异两侧涉及的字段、属性和方法声明开始，方法体变更归到所属方法。后一轮只沿命中位置的所属成员继续查找。相同名字可能属于不同类型，批次中的文件仍需逐处核对。
 
 ## 配置
 
@@ -34,13 +35,13 @@
 - `modules`, `extra_excludes`, `lint_tasks`, `language`
 - `lint_report_paths`: 可选的仓库内 Lint XML；未授权 Gradle 时只读解析并标 partial
 
-能力授权与策略配置分离：`--allow-build-execution`、`--allow-network-rules`、`--install-missing` 分别授权执行目标 Gradle、联网加载固定 Semgrep registry pack、安装缺失工具。任何仓库字段（即使配置策略被信任）都不能授予这些能力。导航降级后端只接受调用方环境变量 `SCAN_ANDROID_NAV_BACKEND`。仓库 `project_context` 只会作为 `repository_context_hint` 暴露为不可信数据，绝不注入 agent prompt。
+能力授权与策略配置分离：`--allow-build-execution`、`--allow-network-rules`、`--install-missing` 分别授权执行目标 Gradle、联网加载固定 Semgrep registry pack、安装缺失工具。任何仓库字段（即使配置策略被信任）都不能授予这些能力。仓库 `project_context` 只会作为 `repository_context_hint` 暴露为不可信数据，绝不注入 agent prompt。
 
 未知字段忽略。配置解析失败不得猜测；使用安全默认并在 notes/warnings 中显示。
 
-`prepare_scope.py` 会把规范化后的 `hunt_samples/hunt_batch_size/hunt_token_budget` 固化为 `run_manifest.effective_hunt_policy`。批次构建和每批 `repo_map.py --budget` 必须共同使用这份 token budget；后续 merge 必须核对实际批次和采样回执与该策略完全一致，禁止事后降低采样数来制造完整状态。
+`prepare_scope.py` 会把规范化后的 `hunt_samples/hunt_batch_size/hunt_token_budget` 固化为 `run_manifest.effective_hunt_policy`。批次构建使用这份 token budget；后续 merge 必须核对实际批次和采样回执与该策略完全一致，禁止事后降低采样数来制造完整状态。
 
-`run_manifest.skill_fingerprint` 绑定扫描指令、agent prompt、规则/查询、脚本及 tree-sitter tag query。Merge 和 render 都重新计算；作用域生成后修改任一执行语义文件，必须重跑。Merge receipt 另对 run manifest 的作用域、策略、信任和仓库版本等不可变字段做独立摘要，允许 render 追加结果统计，但拒绝事后改写扫描策略。
+`run_manifest.skill_fingerprint` 绑定扫描指令、agent prompt、规则/查询及脚本。Merge 和 render 都重新计算；作用域生成后修改任一执行语义文件，必须重跑。Merge receipt 另对 run manifest 的作用域、策略、信任和仓库版本等不可变字段做独立摘要，允许 render 追加结果统计，但拒绝事后改写扫描策略。
 
 ## 工具候选契约
 
@@ -143,7 +144,7 @@ needs-review schema v2 的数组键为 `needs_review`，条目 `status=needs_rev
 
 ## 完整性语义
 
-AI hunter coverage 当前 schema v3 先用 `scope_receipt/context_scope_receipt` 绑定输入清单，并根据当前源码确定性重建全部批次和关系图，拒绝自洽但漏文件、漏技术视角或使用旧关系图的计划。随后逐个核对 `hunt_result`：每个独立 sample 必须覆盖本批全部 `expected_perspectives` 和 `expected_case_ids`，并逐 case 输出 `{status,signals_checked,evidence,conclusion}`；`candidate/mitigated` 证据必须是批内有效 file:line。`business_logic` 每批必做，固定覆盖状态机、身份绑定、金额/配额、分页、时间和分支语义。`files_reviewed[{file,sha256,line_count,ranges}]` 必须精确覆盖批次全部文件。sha256/line_count 必须匹配当前文件，ranges 必须使用严格整数边界且合并后恰好覆盖全文；不同 sample 不得通过并集补齐彼此缺口。`repo_map_N.meta.json` 还必须证明地图未降级、未截断、无未索引源码且与批次/地图哈希一致。
+AI hunter coverage 当前 schema v3 先用 `scope_receipt/context_scope_receipt` 绑定输入清单，并根据当前源码确定性重建全部批次和关系图，拒绝自洽但漏文件、漏技术视角或使用旧关系图的计划。随后逐个核对 `hunt_result`：每个独立 sample 必须覆盖本批全部 `expected_perspectives` 和 `expected_case_ids`，并逐 case 输出 `{status,signals_checked,evidence,conclusion}`；`candidate/mitigated` 证据必须是批内有效 file:line。`business_logic` 每批必做，固定覆盖状态机、身份绑定、金额/配额、分页、时间和分支语义。`files_reviewed[{file,sha256,line_count,ranges}]` 必须精确覆盖批次全部文件。sha256/line_count 必须匹配当前文件，ranges 必须使用严格整数边界且合并后恰好覆盖全文；不同 sample 不得通过并集补齐彼此缺口。
 
 Hunter coverage 通过后必须建立 schema v2 `gap_audit_plan.json`。第二位检测者先独立完整读取相同生产文件，再读取分离的 `gap_prior_N.json` 挑战第一轮 `no_signal/mitigated`；输出 `hunt_gap_result_N.json`。`gap_audit_coverage.json` 会从 schema v3 Hunter 计划和当前 Hunter 结果确定性重建整个 gap plan，拒绝自洽但漏批次/漏 case 的计划；随后对 `perspectives_audited`、逐 case disposition、全文哈希/范围、证据行号和新候选一一校验。它降低模型型漏报，但布尔顺序声明和双遍扫描都不是“理解质量证明”，最终候选仍须 verifier 取证。
 

@@ -224,6 +224,98 @@ class PrepareScopeTests(unittest.TestCase):
             self.assertIn("app/src/main/java/x/B.kt", impact)  # direct caller
             self.assertIn("app/src/main/java/x/C.kt", impact)  # caller of caller
 
+    def test_diff_follows_old_and_new_names_including_method_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            files = {
+                "lib/Api.kt": "fun `persist`() = Unit",
+                "consumer/Old.kt": "val old = ::persist",
+                "consumer/New.kt": "fun use() = store()",
+                "consumer/Other.kt": "fun other() = persisted()",
+            }
+            for rel, body in files.items():
+                path = repo / rel
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(body + "\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run([
+                "git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "commit", "-qm", "baseline",
+            ], cwd=repo, check=True)
+            (repo / "lib/Api.kt").write_text("fun store() = Unit\n")
+            ps.prepare_scope(
+                repo, diff_ref="HEAD", full=False, module=None, globs=[], impact_depth=1,
+                impact=True, out_dir=repo / ".scan/tmp",
+            )
+            scope = (repo / ".scan/tmp/scope.txt").read_text().splitlines()
+            self.assertEqual(set(scope), {"lib/Api.kt", "consumer/Old.kt", "consumer/New.kt"})
+
+            (repo / "lib/Api.kt").unlink()
+            impact = ps._impact_expand(
+                repo, set(), set(files) - {"lib/Api.kt"}, ["lib", "consumer"], 1,
+                deleted={"lib/Api.kt"}, diff_ref="HEAD",
+            )
+            self.assertEqual(impact, {"consumer/Old.kt"})
+
+    def test_diff_constant_uses_its_readers_and_their_callers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            sources = {
+                "Limits.java": "@Shared(1)\nclass Limits { static final long MAX_MS = 10; }",
+                "Worker.java": (
+                    "class Worker {\n"
+                    "    long timeout() { return Limits.MAX_MS; }\n"
+                    "    void unrelated() { log(); }\n"
+                    "}"
+                ),
+                "Caller.kt": "fun poll(w: Worker) = w.timeout()",
+                "AnnotationOnly.kt": "@Shared(1) fun ignored() = Unit",
+                "Other.kt": 'fun elsewhere() { unrelated(); log(); println("MAX_MS") }',
+            }
+            for name, source in sources.items():
+                (repo / name).write_text(source + "\n")
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run([
+                "git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "commit", "-qm", "baseline",
+            ], cwd=repo, check=True)
+            (repo / "Limits.java").write_text(sources["Limits.java"].replace("10;", "20;") + "\n")
+            scope = ps._impact_expand(repo, {"Limits.java"}, set(sources), [], 2, diff_ref="HEAD")
+            self.assertEqual(scope, {"Limits.java", "Worker.java", "Caller.kt"})
+
+    def test_body_edit_uses_enclosing_method_and_changed_call_only(self):
+        java = (
+            "class Example {\n"
+            "    void logElsewhere() { logger.debug(); }\n"
+            "    public int\n    calculate(int x) {\n"
+            '        String label = "}"; // closing brace in text\n'
+            "        if (x > 0) { return first(x); }\n"
+            "        return 0;\n    }\n}"
+        )
+        members, calls = ps._changed_names(java, java.replace("first(x)", "second(x)"))
+        self.assertEqual(members, {"calculate"})
+        self.assertEqual(calls, {"first", "second"})
+
+    def test_kotlin_primary_constructor_does_not_hide_method_body(self):
+        source = (
+            "class Store(private val root: String) {\n"
+            "    fun path(name: String): String {\n"
+            "        return root + name\n"
+            "    }\n}"
+        )
+        changed = source.replace("root + name", 'root + "/" + name')
+        members, _ = ps._changed_names(source, changed, kotlin=True)
+        self.assertEqual(members, {"path"})
+
+    def test_kotlin_template_keeps_property_reference_and_body_owner(self):
+        source = 'fun label() = "limit: ${maxCount}"\nfun other() = Unit\n'
+        rows = ps._impact_lines(source, kotlin=True)
+        self.assertIn("maxCount", ps.IDENTIFIER_RE.findall(rows[0][0]))
+        self.assertEqual(rows[0][1], {"label"})
+        self.assertEqual(rows[1][1], {"other"})
+
     def test_manifest_change_expands_entire_module(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

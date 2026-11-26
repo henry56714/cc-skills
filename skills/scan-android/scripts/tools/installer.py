@@ -9,7 +9,6 @@ scan-android v2 引擎自动检测与安装。
 目录布局:
   ~/.scan-android/
     venv/           Python 虚拟环境（semgrep 等 pip 包，隔离于系统/conda）
-    repomap-venv/   tree-sitter 语法索引 venv（tree-sitter + tree-sitter-language-pack，隔离）
     tools/          JVM 工具二进制（Detekt / PMD）
 
 可通过环境变量覆盖路径:
@@ -45,12 +44,6 @@ VENV_DIR = Path(os.environ.get(
     Path.home() / ".scan-android" / "venv",
 ))
 
-# tree-sitter 语法索引专属 venv（与 semgrep venv 隔离，避免依赖冲突）
-REPOMAP_VENV_DIR = Path(os.environ.get(
-    "SCAN_ANDROID_REPOMAP_VENV",
-    Path.home() / ".scan-android" / "repomap-venv",
-))
-
 # skill 根目录（requirements.txt 所在位置）
 _SKILL_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -58,8 +51,6 @@ _SKILL_ROOT = Path(__file__).resolve().parent.parent.parent
 _DETEKT_VERSION = "1.23.7"
 _PMD_VERSION = "7.10.0"
 _SEMGREP_VERSION = "1.165.0"
-_TREE_SITTER_VERSION = "0.26.0"
-_TREE_SITTER_LANGUAGE_PACK_VERSION = "1.13.3"
 
 
 # ---------------------------------------------------------------------------
@@ -193,56 +184,6 @@ def _venv_package_version(package: str) -> str:
         return proc.stdout.strip() if proc.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
-
-
-def _repomap_venv_python() -> str:
-    if platform.system() == "Windows":
-        return str(REPOMAP_VENV_DIR / "Scripts" / "python.exe")
-    return str(REPOMAP_VENV_DIR / "bin" / "python")
-
-
-def ensure_repomap_venv() -> Path:
-    """确保 tree-sitter 语法索引的独立 venv 就绪（含 tree-sitter + tree-sitter-language-pack）。
-
-    与 semgrep venv 隔离，避免依赖冲突。**调用方须把失败视为非阻塞**——缺失时
-    repo_map.py 会降级、nav_tools.py 会回退纯标准库 source-nav。返回 venv 根路径。
-    """
-    py = _repomap_venv_python()
-    if not Path(py).exists() or not _python_version_ok(py, (3, 10)):
-        _print(f"[installer] 创建 tree-sitter venv: {REPOMAP_VENV_DIR}")
-        bootstrap = _find_python((3, 10))
-        if not bootstrap:
-            raise RuntimeError("tree-sitter 隔离环境需要 Python 3.10+，但未找到可用解释器")
-        REPOMAP_VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.check_call(
-            [bootstrap, "-m", "venv", "--clear", str(REPOMAP_VENV_DIR)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        )
-        subprocess.check_call(
-            [py, "-m", "pip", "install", "--upgrade", "pip",
-             "--quiet", "--disable-pip-version-check"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-    # 校验/补装包
-    version_check = (
-        "import importlib.metadata as m, tree_sitter, tree_sitter_language_pack; "
-        f"assert m.version('tree-sitter') == {_TREE_SITTER_VERSION!r}; "
-        f"assert m.version('tree-sitter-language-pack') == {_TREE_SITTER_LANGUAGE_PACK_VERSION!r}"
-    )
-    check = subprocess.run([py, "-c", version_check], capture_output=True)
-    if check.returncode != 0:
-        _print("[installer] 安装 tree-sitter + tree-sitter-language-pack（pip）...")
-        subprocess.check_call(
-            [py, "-m", "pip", "install",
-             f"tree-sitter=={_TREE_SITTER_VERSION}",
-             f"tree-sitter-language-pack=={_TREE_SITTER_LANGUAGE_PACK_VERSION}",
-             "--quiet", "--disable-pip-version-check"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        )
-        check = subprocess.run([py, "-c", version_check], capture_output=True)
-        if check.returncode != 0:
-            raise RuntimeError("tree-sitter 隔离环境安装后版本校验失败")
-    return REPOMAP_VENV_DIR
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +389,6 @@ def _cli_main() -> int:
   semgrep     semgrep（安装到 venv）
   detekt      Detekt Kotlin 分析器 JAR
   pmd         PMD Java 分析器（~40 MB）
-  repomap     tree-sitter 语法导航层（tree-sitter + language-pack 到独立 venv）
   all         上述全部
 """,
     )
@@ -468,10 +408,9 @@ def _cli_main() -> int:
         "semgrep": ensure_semgrep,
         "detekt": ensure_detekt,
         "pmd": ensure_pmd,
-        "repomap": lambda: (str(ensure_repomap_venv()), False),
     }
     if tool == "all":
-        for name in ["venv", "semgrep", "detekt", "pmd", "repomap"]:
+        for name in ["venv", "semgrep", "detekt", "pmd"]:
             _run_install(name, installers[name])
     elif tool in installers:
         _run_install(tool, installers[tool])
@@ -499,8 +438,6 @@ def _print_status() -> None:
         ("detekt", str(TOOLS_DIR / "detekt" / f"detekt-cli-{_DETEKT_VERSION}-all.jar"),
          (TOOLS_DIR / "detekt" / f"detekt-cli-{_DETEKT_VERSION}-all.jar").exists()),
         ("pmd", find_pmd() or str(TOOLS_DIR / "pmd"), bool(find_pmd())),
-        ("repomap (tree-sitter venv)", str(REPOMAP_VENV_DIR),
-         (REPOMAP_VENV_DIR / ("Scripts/python.exe" if platform.system() == "Windows" else "bin/python")).exists()),
         ("java", shutil.which("java") or "", bool(shutil.which("java"))),
     ]
     for name, path, ok in items:

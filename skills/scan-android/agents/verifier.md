@@ -20,8 +20,8 @@
 
 1. 读取 `file:line` 所在完整方法/类的必要上下文，先确认定位和规则语义正确。
 2. 检查真实可达性、触发条件、Android 版本/组件/生命周期语义及缓解措施。
-3. 有跨文件条件时，读取调用点和定义；不能只根据名字或地图下结论。
-4. 沿关键链做有针对性的读取或导航。先保证至少能走完 6 跳；接口分派、回调、权限/变体或异步链仍未到终端时可扩到 12 次读取。不要为了省读取停在中间节点；达到 12 次仍无法判断时进入 `needs_review`，不要静默丢弃。
+3. 有跨文件条件时，独立读取调用点和定义并核对接收者类型与签名。
+4. 逐跳追到能判断触发条件的位置。关键一跳因缺源码、变体或绑定信息无法核实时，记录缺口并归入 `needs_review`。
 5. 同一根因被多个候选命中时合并，严重度取证据支持的最高值；同一行的不同根因不得合并。
 6. 为每个输出记录建立结构化 `root_cause`。它描述**需要一次修复的根因**，不是当前候选的命中位置：
    - `primary_file`：最合适的修复落点；
@@ -33,16 +33,7 @@
 
 ## 调用链与数据流取证
 
-如果宿主提供原生 LSP，优先使用 definition、references、implementation 和 call hierarchy；它们比名称搜索更适合重载与跨文件跳转。LSP 缺失、项目未加载或结果不完整时，再用以下 source-only 命令降级：
-
-```text
-python3 <SKILL_DIR>/scripts/nav_tools.py --repo <root> --action trace-origin --symbol <Class#method> --depth 6
-python3 <SKILL_DIR>/scripts/nav_tools.py --repo <root> --action callers --symbol <Class#method>
-python3 <SKILL_DIR>/scripts/nav_tools.py --repo <root> --action definition --symbol <Class#method>
-python3 <SKILL_DIR>/scripts/nav_tools.py --repo <root> --action hierarchy --symbol <Type>
-```
-
-LSP 和导航索引都只是取证入口：tree-sitter/source-nav 是名义级，LSP 也可能受 Android Variant、生成代码、接口动态分派、反射或依赖注入影响。每一跳必须回到源码复核。`confidence=ambiguous` 不得直接用于 confirmed；`terminal_no_callers` 只表示索引没找到调用方，不能自动证明它是 Android 入口。
+从候选的具体使用行读起。按当前作用域确认变量声明、赋值分支、字段所属实例。跨文件用 Grep 或 `rg` 搜标识符，再读命中处的完整上下文。每跳在 `origin_trace` 或 `dataflow_path` 里记录源码位置，说明调用了哪个定义、哪个实参传给哪个形参，以及值是否被改写。接口多实现要查实际绑定，方法引用或回调要查注册和执行位置；搜索为空时注明已查范围。
 
 Semgrep taint 候选可能带 `dataflow_path`；它是追踪线索，不是最终证据。必须读取 source、sink 和中间净化/鉴权点。
 

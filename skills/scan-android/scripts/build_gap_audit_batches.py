@@ -143,7 +143,6 @@ def _construct_batch(
         "schema_version": 1,
         "batch": batch,
         "source_batch_file": _repo_rel(repo, batch_path),
-        "repo_map_file": _repo_rel(repo, out_dir / f"repo_map_{batch}.md"),
         "files": batch_obj.get("files", []),
         "expected_perspectives": expected_perspectives,
         "expected_case_ids": expected_cases,

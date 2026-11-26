@@ -444,24 +444,10 @@ class HuntCoverageV2Tests(unittest.TestCase):
     def _coverage(self, root: Path) -> Path:
         path = root / "out/hunt_coverage.json"
         path.parent.mkdir()
-        batch = root / "out/hunt_batch_0.json"
-        code_map = root / "out/repo_map_0.md"
-        batch.write_text('{"batch": 0}')
-        code_map.write_text("# complete map\n")
-        (root / "out/repo_map_0.meta.json").write_text(json.dumps({
-            "schema_version": 2,
-            "backend": "treesitter",
-            "degraded": False,
-            "files_not_indexed": {},
-            "map_truncated": False,
-            "batch_sha256": hashlib.sha256(batch.read_bytes()).hexdigest(),
-            "map_sha256": hashlib.sha256(code_map.read_bytes()).hexdigest(),
-        }))
         path.write_text(json.dumps({
             "schema_version": 2,
             "coverage_ok": True,
             "analysis_gaps": [],
-            "map_receipts_required": True,
             "batches_detail": [{
                 "batch": 0,
                 "expected_perspectives": ["auth_dataflow", "free"],
@@ -550,80 +536,6 @@ class HuntCoverageV2Tests(unittest.TestCase):
             result = hc.check(repo / "out", coverage, 1, repo_root=repo)
             self.assertFalse(result["ok"])
             self.assertIn("文件哈希不匹配", " ".join(result["batches"][0]["problems"]))
-
-    def test_v2_requires_navigation_receipt_when_declared(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            source = repo / "A.kt"
-            source.write_text("one\ntwo\nthree\n")
-            coverage = self._coverage(repo)
-            (repo / "out/repo_map_0.meta.json").unlink()
-            (repo / "out/hunt_result_0_0.json").write_text(json.dumps({
-                "batch": 0,
-                "sample": 0,
-                "perspectives_covered": ["auth_dataflow", "free"],
-                "files_reviewed": [self._receipt(source)],
-                "candidates": [],
-            }))
-            result = hc.check(repo / "out", coverage, 1, repo_root=repo)
-            self.assertFalse(result["ok"])
-            self.assertIn("导航回执", " ".join(result["batches"][0]["problems"]))
-
-    def test_v2_rejects_truncated_repository_map(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            source = repo / "A.kt"
-            source.write_text("one\ntwo\nthree\n")
-            coverage = self._coverage(repo)
-            obj = json.loads(coverage.read_text())
-            obj["map_receipts_required"] = True
-            coverage.write_text(json.dumps(obj))
-            batch = repo / "out/hunt_batch_0.json"
-            code_map = repo / "out/repo_map_0.md"
-            batch.write_text('{"batch": 0}')
-            code_map.write_text("# truncated map\n")
-            (repo / "out/repo_map_0.meta.json").write_text(json.dumps({
-                "schema_version": 2,
-                "backend": "treesitter",
-                "degraded": False,
-                "files_not_indexed": {},
-                "map_truncated": True,
-                "batch_sha256": hashlib.sha256(batch.read_bytes()).hexdigest(),
-                "map_sha256": hashlib.sha256(code_map.read_bytes()).hexdigest(),
-            }))
-            (repo / "out/hunt_result_0_0.json").write_text(json.dumps({
-                "batch": 0,
-                "sample": 0,
-                "perspectives_covered": ["auth_dataflow", "free"],
-                "files_reviewed": [self._receipt(source)],
-                "candidates": [],
-            }))
-            result = hc.check(repo / "out", coverage, 1, repo_root=repo)
-            self.assertFalse(result["ok"])
-            self.assertIn("token 预算", " ".join(result["batches"][0]["problems"]))
-
-    def test_v2_rejects_source_missing_from_navigation_index(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            source = repo / "A.kt"
-            source.write_text("one\ntwo\nthree\n")
-            coverage = self._coverage(repo)
-            meta_path = repo / "out/repo_map_0.meta.json"
-            meta = json.loads(meta_path.read_text())
-            meta["files_not_indexed"] = {
-                "native.cpp": "unsupported-navigation-language",
-            }
-            meta_path.write_text(json.dumps(meta))
-            (repo / "out/hunt_result_0_0.json").write_text(json.dumps({
-                "batch": 0,
-                "sample": 0,
-                "perspectives_covered": ["auth_dataflow", "free"],
-                "files_reviewed": [self._receipt(source)],
-                "candidates": [],
-            }))
-            result = hc.check(repo / "out", coverage, 1, repo_root=repo)
-            self.assertFalse(result["ok"])
-            self.assertIn("导航索引漏文件", " ".join(result["batches"][0]["problems"]))
 
     def test_v2_each_sample_must_cover_all_perspectives(self):
         with tempfile.TemporaryDirectory() as tmp:

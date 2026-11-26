@@ -165,7 +165,6 @@ def current_skill_fingerprint() -> str:
     ]
     for relative, pattern in (
         ("scripts", "*.py"),
-        ("scripts", "*.scm"),
         ("agents", "*.md"),
         ("rules", "*"),
         ("queries", "*"),

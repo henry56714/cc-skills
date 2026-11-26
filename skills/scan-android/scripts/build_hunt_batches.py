@@ -520,7 +520,6 @@ def build_batches(
         "token_budget": token_budget,
         "batching_strategy": "relation-clustered",
         "relation_graph_path": _repo_rel(repo_root, out_dir / "relation_graph.json"),
-        "map_receipts_required": True,
         "relation_graph_stats": relation_graph.get("stats", {}),
         "tech_present": tech_present_all,
         "marker_scan_truncated": marker_scan_truncated,

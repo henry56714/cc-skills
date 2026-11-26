@@ -7,70 +7,11 @@ import sys
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
-from source_nav import SourceNav  # noqa: E402
 from lib_scan import current_skill_fingerprint, run_manifest_invariant_fingerprint  # noqa: E402
 from render_report import (  # noqa: E402
     _coverage_status, _engine_stats_banner, _load_engine_stats,
     _pipeline_stats, _render, _render_needs_review,
 )
-
-
-class SourceNavTests(unittest.TestCase):
-    def test_class_method_definition_filters_same_named_method(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            (repo / "A.kt").write_text("class Alpha {\n  fun save() {}\n}\n")
-            (repo / "B.kt").write_text("class Beta {\n  fun save() {}\n}\n")
-            result = SourceNav(repo).get_definition("Alpha#save")
-            self.assertEqual([item["file"] for item in result], ["A.kt"])
-
-    def test_no_callers_is_not_automatically_an_entry_point(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            (repo / "A.kt").write_text("fun orphan() {}\n")
-            result = SourceNav(repo).trace_origin("A#orphan")
-            terminal = result["chains"][0]["callers"][0]
-            self.assertTrue(terminal["terminal_no_callers"])
-            self.assertFalse(terminal["entry_point"])
-
-    def test_path_local_cycle_detection_keeps_sibling_branches(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            (repo / "A.kt").write_text("fun target() {}\n")
-            (repo / "B.kt").write_text("fun left() { target() }\nfun right() { target() }\n")
-            result = SourceNav(repo).trace_origin("A#target", max_depth=3)
-            callers = result["chains"][0]["callers"]
-            self.assertEqual({c.get("enclosing_symbol") for c in callers}, {"left", "right"})
-
-    def test_receiver_type_inference_and_ambiguous_edges_do_not_recurse(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            (repo / "WorkerPool.java").write_text(
-                "class WorkerPool {\n  void start() {}\n}\n"
-            )
-            (repo / "Caller.java").write_text(
-                "class Caller {\n"
-                "  WorkerPool networkPool;\n"
-                "  Thread cleanupThread;\n"
-                "  void launch() {\n"
-                "    networkPool.start();\n"
-                "    cleanupThread.start();\n"
-                "  }\n"
-                "}\n"
-            )
-            nav = SourceNav(repo)
-            callers = nav.get_callers("WorkerPool#start")
-            by_receiver = {item["receiver"]: item for item in callers}
-            self.assertEqual(by_receiver["networkPool"]["confidence"], "high")
-            self.assertEqual(by_receiver["networkPool"]["matched_by"], "inferred-receiver-type")
-            self.assertEqual(by_receiver["cleanupThread"]["confidence"], "ambiguous")
-            trace = nav.trace_origin("WorkerPool#start", max_depth=4)
-            ambiguous = next(
-                item for item in trace["chains"][0]["callers"]
-                if item.get("receiver") == "cleanupThread"
-            )
-            self.assertTrue(ambiguous["not_expanded"])
-            self.assertNotIn("callers", ambiguous)
 
 
 class ReportTests(unittest.TestCase):

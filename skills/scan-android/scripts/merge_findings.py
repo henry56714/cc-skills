@@ -64,7 +64,7 @@ PASSTHROUGH_OPTIONAL = (
 )
 
 # 取证闸（C）：以下「条件触发型」类别的缺陷只有在关键值（Context/输入/调用线程）
-# 回溯到终端源头后才成立。verifier 须用 nav_tools `trace-origin` 取证并把源头链写入
+# 回溯到终端源头后才成立。verifier 须逐跳读取源码取证并把源头链写入
 # `dataflow_path`（或显式 `origin_trace`）。缺失源头链的此类 finding 视为**取证未完成**，
 # 转入 needs-review——防止「仅凭 sink 模式」的未取证结论混入正式报告。
 ORIGIN_REQUIRED_PREFIXES = (
@@ -377,8 +377,6 @@ def main() -> int:
 
             artifact_groups = {
                 ".scan/tmp/hunt_batch_*.json": sorted(tmp_dir.glob("hunt_batch_*.json")),
-                ".scan/tmp/repo_map_*.md": sorted(tmp_dir.glob("repo_map_*.md")),
-                ".scan/tmp/repo_map_*.meta.json": sorted(tmp_dir.glob("repo_map_*.meta.json")),
                 ".scan/tmp/hunt_result_*.json": sorted(tmp_dir.glob("hunt_result_*.json")),
                 ".scan/tmp/gap_audit_batch_*.json": sorted(tmp_dir.glob("gap_audit_batch_*.json")),
                 ".scan/tmp/gap_prior_*.json": sorted(tmp_dir.glob("gap_prior_*.json")),

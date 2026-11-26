@@ -24,9 +24,9 @@
 
 ## 扫描结构
 
-1. `prepare_scope.py` 生成变更 + 影响切片：先沿 Manifest/component、资源、source set、import 与 Gradle module 关系扩展，再补 callers/callees；删除文件从基线提取声明并保守扩到调用方/模块。Git diff 路径使用 NUL 分隔，非 ASCII/特殊字符文件名不会因引用转义漏掉。测试、规格和 docs 单列为只读逻辑上下文。
+1. `prepare_scope.py` 生成变更 + 影响切片：先沿 Manifest/component、资源、source set、import 与 Gradle module 关系扩展，再按改动行查字段引用、所属方法的调用方及该行调用的方法定义；改名时同时查旧名和新名；删除文件按基线名字和模块扩展。Git diff 路径使用 NUL 分隔，非 ASCII/特殊字符文件名不会因引用转义漏掉。测试、规格和 docs 单列为只读逻辑上下文。
 2. Semgrep、Detekt、PMD correctness/concurrency/security profile、已有 Lint XML，以及显式授权生成的 Android Lint 报告产生候选。Lint 按模块与 flavor dimension 组合运行 shipping 变体并在报告被下一任务覆盖前摄取；Detekt 缺 Android 变体 classpath 时保留语法候选并标 partial。
-3. `relation_graph.py` 构建 source-only Android 文件图；AI hunter 以风险为种子、按关系聚类分批，使用 LSP（宿主可用时）或 tree-sitter/source-nav 跨文件导航，逐项完成 case assessment 和默认双采样。业务逻辑视角每批必审，不依赖 marker。
+3. `relation_graph.py` 构建 source-only Android 文件图；AI hunter 以风险为种子、按关系聚类分批，用 Grep 或 `rg` 找使用点，回读声明和实参核对每一跳，逐项完成 case assessment 和默认双采样。业务逻辑视角每批必审，不依赖 marker。
 4. 第二位 gap auditor 先独立通读，再挑战 Hunter 的 `no_signal/mitigated`，专查状态机、切号、金额/配额、分页、时区、失败回滚及乱序/重复回调漏报；完整性闸会从 Hunter 产物确定性重建它的全部批次和 case。
 5. 独立 verifier 对工具、Hunter 和 gap-auditor 的全部候选逐条取证。批次构造与 merge 都按运行计划核对候选生产者的精确集合；false positive 也必须回传排除理由、源码位置和可原样匹配的缓解片段，confirmed 的行号与数据流节点会机械核对。
 6. Merge 按一次修复对应的根因跨文件/规则合并，并保留全部相关定位。
@@ -51,7 +51,7 @@
 
 ## 安全与可复现性
 
-- Semgrep、tree-sitter 依赖固定版本并装在隔离 venv。
+- Semgrep 使用固定版本的隔离 venv。
 - Semgrep 在线 registry 默认关闭；只有本次调用的 `--allow-network-rules` 能开启，仓库配置不能授予网络能力。
 - Lint 默认不执行 Gradle；已有 XML 只读摄取但不冒充当前变体完整结果。授权后逐项运行按模块和 flavor dimension 组合探测到的 shipping 变体，不在首个成功任务停止；静态无法确定变体时保持 partial。
 - 缺失工具默认不自动安装；只有显式 `--install-missing` 才联网并写 `~/.scan-android`。

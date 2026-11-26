@@ -172,17 +172,6 @@ class PipelineEndToEndTests(unittest.TestCase):
             batch_obj = json.loads(hunt_batch.read_text())
             expected_perspectives = batch_obj["expected_perspectives"]
             expected_cases = batch_obj["expected_case_ids"]
-            code_map = scan_tmp / "repo_map_0.md"
-            code_map.write_text("# complete map\n")
-            (scan_tmp / "repo_map_0.meta.json").write_text(json.dumps({
-                "schema_version": 2,
-                "backend": "treesitter",
-                "degraded": False,
-                "files_not_indexed": {},
-                "map_truncated": False,
-                "batch_sha256": hashlib.sha256(hunt_batch.read_bytes()).hexdigest(),
-                "map_sha256": hashlib.sha256(code_map.read_bytes()).hexdigest(),
-            }))
             (scan_tmp / "hunt_result_0_0.json").write_text(json.dumps({
                 "batch": 0,
                 "sample": 0,

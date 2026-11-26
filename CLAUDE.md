@@ -17,7 +17,7 @@ Skills are **markdown-orchestrated**:
 
 ## Scripts (`skills/scan-android/scripts/`)
 
-- **Python standard library only.** The repo has no runtime dependencies of its own. Scan engines (semgrep, detekt, pmd, joern) are detected by default; installation to `~/.scan-android/` is allowed only when the caller explicitly passes `--install-missing`. Never add them as repo dependencies.
+- **Python standard library only.** The repo has no runtime dependencies of its own. Scan engines (semgrep, detekt, pmd, Android Lint) are detected by default; installation to `~/.scan-android/` is allowed only when the caller explicitly passes `--install-missing`. Never add them as repo dependencies.
 - Tests use the standard-library `unittest` runner. Validate scripts with both `unittest discover` and `py_compile`; real forward testing additionally runs the deterministic pipeline on an Android project.
 
 ## scan-android architecture facts (don't regress these)

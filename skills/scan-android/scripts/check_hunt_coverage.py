@@ -128,7 +128,7 @@ _CASE_STATUSES = {"no_signal", "mitigated", "candidate", "needs_context"}
 _PLAN_COMPARE_FIELDS = (
     "schema_version", "total_input", "analyzed", "batched",
     "generated_excluded", "missing", "uncovered", "coverage_ok", "batches",
-    "batch_size", "token_budget", "batching_strategy", "map_receipts_required",
+    "batch_size", "token_budget", "batching_strategy",
     "relation_graph_stats", "tech_present", "marker_scan_truncated",
     "analysis_gaps", "batches_detail", "scope_receipt",
     "context_scope_receipt", "context_scope_path", "context_files",
@@ -333,12 +333,6 @@ def _check_v2(
             "analysis_gaps": upstream_gaps if isinstance(upstream_gaps, list) else [],
             "upstream_coverage_ok": cov.get("coverage_ok"),
         }
-    if cov.get("map_receipts_required") is not True:
-        return {
-            "schema_version": cov.get("schema_version", 2),
-            "ok": False,
-                "error": "schema v2+ 必须启用 repo_map 导航回执，不能省略完整性闸",
-        }
     expected_by_batch: dict[int, set[str]] = {}
     expected_cases_by_batch: dict[int, set[str]] = {}
     files_by_batch: dict[int, set[str]] = {}
@@ -366,48 +360,6 @@ def _check_v2(
             files_by_batch[batch] = set(files)
     except (TypeError, ValueError, KeyError) as exc:
         return {"ok": False, "error": f"覆盖率清单批次字段无效: {exc}"}
-
-    navigation_by_batch: dict[int, dict] = {}
-    navigation_problems: dict[int, list[str]] = {}
-    if cov.get("map_receipts_required") is True:
-        for batch in expected_by_batch:
-            meta_path = out_dir / f"repo_map_{batch}.meta.json"
-            map_path = out_dir / f"repo_map_{batch}.md"
-            batch_path = out_dir / f"hunt_batch_{batch}.json"
-            meta = _load_json(meta_path)
-            if not isinstance(meta, dict) or "__error__" in meta:
-                navigation_problems.setdefault(batch, []).append("缺失或无效的 repo_map 导航回执")
-                continue
-            navigation_by_batch[batch] = meta
-            if meta.get("schema_version") != 2:
-                navigation_problems.setdefault(batch, []).append("repo_map 回执 schema 缺失或过旧")
-            if meta.get("backend") != "treesitter" or meta.get("degraded") is not False:
-                navigation_problems.setdefault(batch, []).append(
-                    f"导航后端降级: {meta.get('backend', 'unknown')}"
-                )
-            files_not_indexed = meta.get("files_not_indexed", {})
-            if not isinstance(files_not_indexed, dict):
-                navigation_problems.setdefault(batch, []).append("repo_map 未提供合法 files_not_indexed 回执")
-            elif files_not_indexed:
-                navigation_problems.setdefault(batch, []).append(
-                    "导航索引漏文件: " + ", ".join(sorted(files_not_indexed))
-                )
-            if type(meta.get("map_truncated")) is not bool:
-                navigation_problems.setdefault(batch, []).append("repo_map 未明确声明是否截断")
-            elif meta.get("map_truncated") is True:
-                navigation_problems.setdefault(batch, []).append(
-                    "repo_map 达到 token 预算并发生截断；提高 --budget 后重建"
-                )
-            try:
-                current_batch_hash = hashlib.sha256(batch_path.read_bytes()).hexdigest()
-                current_map_hash = hashlib.sha256(map_path.read_bytes()).hexdigest()
-            except OSError:
-                navigation_problems.setdefault(batch, []).append("repo_map 或 hunt_batch 文件不可读")
-                continue
-            if meta.get("batch_sha256") != current_batch_hash:
-                navigation_problems.setdefault(batch, []).append("repo_map 回执绑定的 hunt_batch 已变化")
-            if meta.get("map_sha256") != current_map_hash:
-                navigation_problems.setdefault(batch, []).append("repo_map 回执绑定的地图已变化")
 
     samples_by_batch: dict[int, set[int]] = {}
     covered_by_batch: dict[int, set[str]] = {}
@@ -477,7 +429,7 @@ def _check_v2(
     all_ok = True
     for batch in sorted(expected_by_batch):
         samples = samples_by_batch.get(batch, set())
-        problems = list(navigation_problems.get(batch, [])) + list(sample_problems.get(batch, []))
+        problems = list(sample_problems.get(batch, []))
         if len(samples) < min_samples:
             problems.append(f"完整样本不足: {len(samples)} < {min_samples}")
         ok = not problems
@@ -495,7 +447,6 @@ def _check_v2(
             "results": len(samples),
             "ok": ok,
             "problems": problems,
-            "navigation": navigation_by_batch.get(batch),
         })
 
     stray_results = sorted(set(samples_by_batch) - set(expected_by_batch))
@@ -511,7 +462,6 @@ def _check_v2(
         "unparseable_attest": [],
         "unparseable_results": bad_results,
         "duplicate_samples": duplicate_samples,
-        "navigation_receipts_required": cov.get("map_receipts_required") is True,
     }
 
 

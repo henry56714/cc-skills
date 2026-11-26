@@ -7,7 +7,7 @@
   .scan/tmp/hunt_scope.txt  AI hunter 业务文件作用域
 
 diff 模式不是简单的 changed-files：它会加入受构建/Manifest 变更影响的模块，
-沿 Android 文件关系图扩展，并对 Java/Kotlin 的变更方法做有界 callers/callees 扩展。
+沿 Android 文件关系图扩展，并按 Java/Kotlin 标识符匹配补入可能受影响的文件。
 """
 
 from __future__ import annotations
@@ -21,6 +21,9 @@ import re
 import subprocess
 import sys
 import uuid
+from bisect import bisect_right
+from difflib import SequenceMatcher
+from itertools import accumulate
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -30,7 +33,6 @@ from lib_scan import (  # noqa: E402
     effective_hunt_policy, now_iso, resolve_cli_path, resolve_repo_path,
 )
 from relation_graph import build_relation_graph, expand_from_files  # noqa: E402
-from source_nav import SourceNav  # noqa: E402
 
 
 SKIP_DIRS = {
@@ -68,19 +70,118 @@ MODULE_WIDE_NAMES = {
     "consumer-rules.pro", "network_security_config.xml", "data_extraction_rules.xml",
     "backup_rules.xml",
 }
-DECL_RE = re.compile(
-    r"(?:\bfun\s+|\b(?:public|private|protected|internal|static|final|synchronized|native|abstract|"
-    r"suspend|inline|open|override|operator|infix|tailrec|external)\s+)*"
-    r"(?:[A-Za-z_$][\w$<>?\[\]., ]+\s+)?([A-Za-z_$][\w$]*)\s*\("
+# Text hints for choosing files. No receiver/type resolution is required here.
+IDENTIFIER = r"(?:`[^`\r\n]+`|(?:[^\W\d]|\$)[\w$]*)"
+IDENTIFIER_RE = re.compile(IDENTIFIER)
+CALL_RE = re.compile(rf"(?<![@\w$])({IDENTIFIER})\s*\(|::\s*({IDENTIFIER})")
+LITERAL_OR_COMMENT = re.compile(
+    r'//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|"""[\s\S]*?(?:"""|\Z)|'
+    r'"(?:\\.|[^"\\\n])*"|'
+    r"'(?:\\.|[^'\\\n])*'"
 )
-CALL_RE = re.compile(r"(?<![\w$])([A-Za-z_$][\w$]*)\s*\(")
-CALL_STOP = {
-    "if", "for", "while", "when", "switch", "catch", "return", "throw", "new",
-    "super", "this", "synchronized", "require", "check", "assert",
-}
-TYPE_DECL_RE = re.compile(
-    r"\b(?:class|interface|object|record|enum\s+class|enum)\s+([A-Za-z_$][\w$]*)"
+TEMPLATE_NAME = re.compile(rf"(?<!\\)\$(?:({IDENTIFIER})|\{{([^{{}}]*)\}})")
+# Track just declarations and their lexical extent. The Java alternative
+# looks for a return/field type, so ordinary receiver.method() calls are uses.
+OUTLINE = re.compile(
+    rf"\b(?:class|interface|object|record|enum(?:\s+class)?)\s+(?P<type>{IDENTIFIER})"
+    rf"|\bfun\s+(?:<[^>]+>\s*)?(?:[\w.<>?]+\.)?(?P<function>{IDENTIFIER})\s*(?=\()"
+    rf"|\b(?:val|var)\s+(?P<property>{IDENTIFIER})"
+    rf"|(?<![\w$.])(?!(?:return|throw|new|case|yield|else|class|object|interface|"
+    rf"enum|record|package|import)\b){IDENTIFIER}(?:\s*<[^;={{}}()]*>)?(?:\[\])*\s+"
+    rf"(?P<java>{IDENTIFIER})(?=\s*[(=;])"
+    r"|(?P<boundary>[{};])"
 )
+CONTROL_WORDS = {"if", "for", "while", "when", "switch", "catch", "return",
+                 "throw", "new", "super", "this", "synchronized", "try"}
+
+
+def _mask_literal(match: re.Match, kotlin: bool) -> str:
+    # Keep offsets and newlines. A literal still counts as code if a change
+    # consists entirely of a new initializer or return value.
+    fill = " " if match[0].startswith("/") else "0"
+    masked = re.sub(r"[^\n]", fill, match[0])
+    if kotlin and match[0].startswith('"') and "$" in match[0]:
+        # Names in Kotlin string templates are executable references.
+        chars = list(masked)
+        for template in TEMPLATE_NAME.finditer(match[0]):
+            start, end = template.span(1 if template[1] is not None else 2)
+            chars[start:end] = template.string[start:end]
+            if start > 0:
+                chars[start - 1] = " "
+            if end < len(chars):
+                chars[end] = " "
+        return "".join(chars)
+    return masked
+
+
+def _impact_lines(text: str, *, kotlin: bool) -> list[tuple[str, set[str], set[str]]]:
+    """Return code, enclosing members and declarations per line (scope hints)."""
+    code = LITERAL_OR_COMMENT.sub(lambda m: _mask_literal(m, kotlin), text)
+    lines = code.splitlines(keepends=True)
+    rows = [(line, set(), set()) for line in lines]
+    ends = list(accumulate(map(len, lines)))
+    depth = 0
+    member = ""
+    member_depth = start_line = 0
+    type_header_depth = None
+    for event in OUTLINE.finditer(code):
+        kind = event.lastgroup
+        row = bisect_right(ends, event.start(kind))
+        symbol = event[kind]
+        if kind == "boundary":
+            if symbol == "{":
+                # Kotlin primary-constructor properties end at the class body.
+                if depth == type_header_depth:
+                    member = ""
+                    type_header_depth = None
+                depth += 1
+                continue
+            if symbol == "}":
+                depth -= 1
+            if not member or depth > member_depth:
+                continue
+        elif member and depth > member_depth:
+            continue  # A local declaration belongs to the enclosing member.
+
+        if member:
+            # At a new declaration the preceding expression-bodied Kotlin
+            # member ends before this line; closing delimiters belong to it.
+            stop = row + 1 if kind == "boundary" else row
+            for _, owners, _ in rows[start_line:stop]:
+                owners.add(member)
+        member = ""
+        if kind != "boundary":
+            name = symbol.strip("`")
+            rows[row][2].add(name)
+            if kind == "type":
+                type_header_depth = depth
+            else:
+                if kind == "function":
+                    type_header_depth = None
+                member, member_depth = name, depth
+                start_line = bisect_right(ends, event.start())
+    if member:
+        for _, owners, _ in rows[start_line:]:
+            owners.add(member)
+    return rows
+
+
+def _changed_names(before: str, after: str, *, kotlin: bool = False) -> tuple[set[str], set[str]]:
+    """Use both sides of an edit: callers may still use the old member name."""
+    old, new = before.splitlines(), after.splitlines()
+    old_rows = _impact_lines(before, kotlin=kotlin)
+    new_rows = _impact_lines(after, kotlin=kotlin)
+    members: set[str] = set()
+    called: set[str] = set()
+    for tag, i, j, k, end in SequenceMatcher(None, old, new).get_opcodes():
+        if tag == "equal":
+            continue
+        for line, owners, declarations in old_rows[i:j] + new_rows[k:end]:
+            if not line.strip():
+                continue
+            members.update(owners | declarations)
+            called.update((m[1] or m[2]).strip("`") for m in CALL_RE.finditer(line))
+    return members, called - CONTROL_WORDS
 
 
 def _matches_any(rel: str, patterns: list[str]) -> bool:
@@ -233,24 +334,6 @@ def _module_for(rel: str, modules: list[str]) -> str | None:
     return max(matches, key=len) if matches else None
 
 
-def _extract_symbols_text(text: str) -> tuple[set[str], set[str]]:
-    declarations = {m.group(1) for m in DECL_RE.finditer(text)} - CALL_STOP
-    calls = {m.group(1) for m in CALL_RE.finditer(text)} - CALL_STOP
-    return declarations, calls
-
-
-def _extract_types_text(text: str) -> set[str]:
-    return {match.group(1) for match in TYPE_DECL_RE.finditer(text)}
-
-
-def _extract_symbols(path: Path) -> tuple[set[str], set[str]]:
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return set(), set()
-    return _extract_symbols_text(text)
-
-
 def _git_file_text(repo: Path, ref: str, rel: str) -> str:
     proc = subprocess.run(
         ["git", "-C", str(repo), "show", f"{ref}:{rel}"],
@@ -306,68 +389,39 @@ def _impact_expand(
             diagnostics.append({"backend": "relation_graph", "files": graph_gaps})
         impacted.update(expand_from_files(graph, direct, depth) & all_files)
 
-    changed_code = [f for f in direct if Path(f).suffix.lower() in {".java", ".kt"}]
-    deleted_code = [f for f in deleted if Path(f).suffix.lower() in {".java", ".kt"}]
-    if not (changed_code or deleted_code) or depth <= 0:
+    code_suffixes = {".java", ".kt", ".kts"}
+    changed_code = {rel for rel in changed_paths if Path(rel).suffix.lower() in code_suffixes}
+    if not changed_code or depth <= 0:
         return impacted
 
-    nav = SourceNav(repo)
-    declarations: set[str] = set()
-    calls: set[str] = set()
-    for rel in changed_code:
-        ds, cs = _extract_symbols(repo / rel)
-        declarations.update(ds)
-        calls.update(cs)
-    for rel in deleted_code:
-        ds, cs = _extract_symbols_text(_git_file_text(repo, diff_ref, rel))
-        declarations.update(ds)
-        calls.update(cs)
+    members: set[str] = set()
+    callees: set[str] = set()
+    for rel in sorted(changed_code):
+        before = _git_file_text(repo, diff_ref, rel)
+        after = (repo / rel).read_text(encoding="utf-8", errors="replace") if rel in direct else ""
+        changed_members, changed_callees = _changed_names(before, after, kotlin=not rel.endswith(".java"))
+        members.update(changed_members)
+        callees.update(changed_callees)
 
-    # A deleted type with no methods can still break callers/importers. Scan
-    # current Java/Kotlin sources for exact type-name references instead of
-    # depending only on method-name navigation.
-    deleted_types: set[str] = set()
-    for rel in deleted_code:
-        deleted_types.update(_extract_types_text(_git_file_text(repo, diff_ref, rel)))
-    if deleted_types:
-        type_ref = re.compile(
-            r"\b(?:" + "|".join(re.escape(name) for name in sorted(deleted_types)) + r")\b"
-        )
-        for rel in sorted(all_files):
-            if Path(rel).suffix.lower() not in {".java", ".kt", ".kts"}:
-                continue
-            try:
-                if type_ref.search((repo / rel).read_text(encoding="utf-8", errors="replace")):
-                    impacted.add(rel)
-            except OSError:
-                if diagnostics is not None:
-                    diagnostics.append({"backend": "deleted_type_reference", "files": [rel]})
-
-    # Callees：把变更文件直接调用的方法定义加入作用域。
-    for name in sorted(calls):
-        for d in nav.get_definition(f"Any#{name}"):
-            if d.get("file") in all_files:
-                impacted.add(d["file"])
-
-    # Callers：逐层加入调用者文件；名字级导航宁可扩宽，不静默漏掉潜在入口。
-    frontier = set(declarations)
-    seen_names: set[str] = set()
+    # A reference can affect its enclosing member's callers on the next hop.
+    # A callee mentioned by changed code only adds its definition file.
+    code_files = sorted(rel for rel in all_files if Path(rel).suffix.lower() in code_suffixes)
+    searched: set[str] = set()
     for _ in range(depth):
-        next_frontier: set[str] = set()
-        for name in sorted(frontier - seen_names):
-            seen_names.add(name)
-            for caller in nav.get_callers(name):
-                rel = caller.get("file", "")
-                if rel in all_files:
-                    impacted.add(rel)
-                enclosing = caller.get("enclosing_symbol", "")
-                if enclosing:
-                    next_frontier.add(enclosing)
-        frontier = next_frontier
-        if not frontier:
+        if not members and not callees:
             break
-    if nav.files_not_indexed and diagnostics is not None:
-        diagnostics.append({"backend": "source_nav", "files": nav.files_not_indexed})
+        next_members: set[str] = set()
+        for rel in code_files:
+            text = (repo / rel).read_text(encoding="utf-8", errors="replace")
+            for line, owners, declarations in _impact_lines(text, kotlin=not rel.endswith(".java")):
+                if declarations & callees:
+                    impacted.add(rel)
+                if any(m[0].strip("`") in members for m in IDENTIFIER_RE.finditer(line)):
+                    impacted.add(rel)
+                    next_members.update(owners)
+        searched.update(members)
+        members = next_members - searched
+        callees.clear()
     return impacted
 
 

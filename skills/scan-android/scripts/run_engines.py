@@ -5,7 +5,6 @@
 注册可用的引擎 adapter，逐个运行，把各引擎产出的候选归一化为统一契约后聚合输出。
 后续阶段只需新增 adapter 并在 _REGISTRY 注册，
 本编排器与下游管线（LLM 验证 / 去重 / 报告）均无需改动。
-（注：tree-sitter 是 verifier 的调用/类型导航后端，不是候选生成引擎，见 nav_tools.py。）
 
 用法:
     run_engines.py --scope-files PATH [--rules-dir DIR]
@@ -55,9 +54,6 @@ from lib_scan import (
 # 已注册引擎，按"广度→深度"优先级排列。规则全部来自社区库/引擎自带。
 # - P1: semgrep（社区 registry + 本地补充，含 taint 模式）、detekt（Kotlin）、pmd（Java）、lint（Android）
 # 本 skill 只扫描源码工程，不注册 APK/AAB 引擎。
-# 注：跨文件**调用/类型**导航由 tree-sitter 语法索引提供，见 nav_tools.py，
-#     供 verifier 取证调用链——它不是候选生成引擎，故不在本注册表内。
-#     深层污点/数据流由 Semgrep taint + AI 狩猎（rules/ai/）覆盖。
 _REGISTRY: list[EngineAdapter] = [
     SemgrepAdapter(),   # P1: 广度（含社区 registry 包 + taint 模式）
     DetektAdapter(),    # P1: Kotlin 专项
