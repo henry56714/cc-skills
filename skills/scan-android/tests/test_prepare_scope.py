@@ -187,7 +187,6 @@ class PrepareScopeTests(unittest.TestCase):
                 scan_tmp / "hunt_result_0_0.json",
                 scan_tmp / "verified_batch_0.json",
                 scan_tmp / "merge_receipt.json",
-                scan_tmp / "repo_map_0.meta.json",
                 scan_tmp / "gap_audit_batch_0.json",
                 scan_tmp / "gap_prior_0.json",
                 scan_tmp / "hunt_gap_result_0.json",

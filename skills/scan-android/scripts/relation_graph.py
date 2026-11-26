@@ -7,7 +7,7 @@ executed: exact imports, unique type references, Android component names,
 resource references, source-set overlays, and Gradle project dependencies.
 
 Every edge keeps its reason and source evidence.  Consumers must treat the
-graph as navigation context, not as proof of runtime reachability.
+graph as scope-expansion context, not as proof of runtime reachability.
 """
 
 from __future__ import annotations

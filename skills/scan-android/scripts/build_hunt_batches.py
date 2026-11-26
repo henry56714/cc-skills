@@ -405,8 +405,8 @@ def build_batches(
     for stale in out_dir.glob("hunt_batch_*.json"):
         stale.unlink()
     for pattern in (
-        "hunt_result_*.json", "hunt_attest_*.json", "repo_map_*.md",
-        "repo_map_*.meta.json", "gap_audit_batch_*.json", "gap_prior_*.json",
+        "hunt_result_*.json", "hunt_attest_*.json",
+        "gap_audit_batch_*.json", "gap_prior_*.json",
         "hunt_gap_result_*.json",
     ):
         for stale in out_dir.glob(pattern):

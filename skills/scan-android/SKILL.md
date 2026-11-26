@@ -244,6 +244,6 @@ python3 <SKILL_DIR>/scripts/render_report.py --engine-results .scan/tmp/engine-r
 ## 维护规则
 
 - 新的浅层/数据流模式优先加到 `queries/semgrep/android.yaml`，同时给 metadata 的 `rule_id/category/severity`。
-- 新的跨文件/业务逻辑线索加到 `rules/ai/hunting.md`，并把新主题映射到 hunter perspective；Android 文件关系维护在 `scripts/relation_graph.py`，每条边必须保留 kind/evidence 且只作导航线索。
+- 新的跨文件/业务逻辑线索加到 `rules/ai/hunting.md`，并把新主题映射到 hunter perspective；Android 文件关系维护在 `scripts/relation_graph.py`，每条边必须保留 kind/evidence 且只作扩展线索。
 - 新 adapter 必须输出统一 Candidate、明确 complete/partial/failed，并提供解析/超时/截断测试。
 - 不添加 APK/AAB/反编译路径或 hybrid 分支。

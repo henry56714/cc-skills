@@ -564,7 +564,6 @@ def _invalidate_previous_run(out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     generated_patterns = (
         "engine-results.json", "hunt_batch_*.json", "hunt_result_*.json",
-        "repo_map_*.md", "repo_map_*.meta.json",
         "gap_audit_batch_*.json", "gap_prior_*.json", "hunt_gap_result_*.json",
         "verify_batch_*.json", "verified_batch_*.json",
         "hunt_coverage.json", "hunt_perspective_coverage.json",
